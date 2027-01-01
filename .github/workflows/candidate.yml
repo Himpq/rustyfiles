@@ -1,5 +1,12 @@
 name: One fork release candidate
 on:
+  # Independent, synthetic trust-chain test. Does not invoke application build or publish anything.
+  workflow_dispatch:
+    inputs:
+      probe_only:
+        type: boolean
+        required: true
+        default: true
   workflow_call:
     inputs:
       tag:
@@ -11,7 +18,7 @@ on:
 permissions: {}
 jobs:
   build:
-    if: github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
+    if: inputs.probe_only != true && github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -126,3 +133,26 @@ jobs:
             exit 0
           fi
           gh release create "candidate-$RELEASE_TAG" candidate/* --repo Himpq/rustyfiles --draft --target "$GITHUB_SHA" --title "Unsigned fork candidate $RELEASE_VERSION" --notes "Automated tests/packaging and GitHub provenance verification passed. Upstream source and exact fork patch are recorded in source-provenance.json. Not Authenticode-signed; not for automatic installation. Candidate tags never enter the updater."
+  trust-probe:
+    if: inputs.probe_only == true && github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Produce fixed non-executable test fixture
+        run: printf 'RustyFiles fork trust probe; not an update package\n' > trust-fixture.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: trust-fixture.txt
+      - name: Verify the exact origin, workflow and GitHub-hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify trust-fixture.txt --repo Himpq/rustyfiles --signer-workflow Himpq/rustyfiles/.github/workflows/candidate.yml --source-ref refs/heads/automation --deny-self-hosted-runners
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trust-fixture
+          path: trust-fixture.txt
+          if-no-files-found: error
+          retention-days: 3
