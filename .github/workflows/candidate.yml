@@ -126,4 +126,3 @@ jobs:
             exit 0
           fi
           gh release create "candidate-$RELEASE_TAG" candidate/* --repo Himpq/rustyfiles --draft --target "$GITHUB_SHA" --title "Unsigned fork candidate $RELEASE_VERSION" --notes "Automated tests/packaging and GitHub provenance verification passed. Upstream source and exact fork patch are recorded in source-provenance.json. Not Authenticode-signed; not for automatic installation. Candidate tags never enter the updater."
-

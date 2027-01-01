@@ -39,7 +39,7 @@ def plan(upstream, candidates):
 
 
 def releases(repo):
-    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], text=True))
+    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], encoding="utf-8"))
     return [item for page in pages for item in page]
 
 
