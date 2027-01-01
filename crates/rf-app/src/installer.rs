@@ -551,7 +551,7 @@ fn release_feed(
         log::warn!("update: cannot read {repo} {latest} ({channel}): {e}");
         unreadable_feed()
     })?;
-    if repo != NIGHTLY_REPO && feed.Assets.iter().any(|a| a.Type.eq_ignore_ascii_case("Delta")) {
+    if (NIGHTLY_REPO == REPO || repo != NIGHTLY_REPO) && feed.Assets.iter().any(|a| a.Type.eq_ignore_ascii_case("Delta")) {
         for tag in tags.iter().filter(|t| *t != latest) {
             match manifest(tag) {
                 Ok(more) => feed.Assets.extend(more.Assets),
