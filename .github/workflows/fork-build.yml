@@ -1,0 +1,66 @@
+name: Fork release candidates
+on:
+  schedule:
+    - cron: '23 1,13 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: fork-release-candidates
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fast-forward main only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init mirror
+          cd mirror
+          git remote add origin https://github.com/Himpq/rustyfiles.git
+          git remote add upstream https://github.com/gelenmedya/rustyfiles.git
+          gh auth setup-git
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git fetch --no-tags upstream refs/heads/main:refs/remotes/upstream/main
+          git merge-base --is-ancestor origin/main upstream/main
+          # GitHub's repository token does not generate push-triggered workflow runs.
+          # If write access or workflow-file updates are denied, stop; never use a PAT here.
+          git push origin refs/remotes/upstream/main:refs/heads/main
+  plan:
+    if: github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s scripts
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/plan.py
+  candidate:
+    needs: [plan, mirror]
+    if: needs.plan.outputs.has_work == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/candidate.yml
+    with:
+      tag: ${{ matrix.tag }}
+      version: ${{ matrix.version }}
+

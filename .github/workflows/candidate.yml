@@ -1,0 +1,129 @@
+name: One fork release candidate
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+permissions: {}
+jobs:
+  build:
+    if: github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch exactly the official release and reviewed fork patch
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-beta\.(0|[1-9]\d*))?$' -or $env:RELEASE_TAG -cne "v$env:RELEASE_VERSION") { throw 'Invalid release tag' }
+          git init source
+          Set-Location source
+          git fetch --no-tags https://github.com/gelenmedya/rustyfiles.git "refs/tags/$($env:RELEASE_TAG)"
+          $release = git rev-parse 'FETCH_HEAD^{commit}'
+          git fetch --no-tags https://github.com/Himpq/rustyfiles.git refs/heads/fork-source:refs/remotes/fork/source
+          $base = '0e11036419d8a3cb2aa29f7627eb4f0e7be4904c'
+          $patch = '3df3dc12bff83d59d2001fde07f017c4a28f0b70'
+          git merge-base --is-ancestor $patch refs/remotes/fork/source
+          # Apply the reviewed patch to the release's exact tree. Conflicts end the job, not hand-wave resolutions.
+          $tree = git merge-tree --write-tree "--merge-base=$base" $release $patch
+          if ($tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Patch merge did not yield a clean tree' }
+          $commit = git -c user.name='Fork candidate build' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree $tree -p $release -p $patch -m "Candidate $env:RELEASE_TAG"
+          git checkout --detach $commit
+          python -c "import tomllib,os; assert tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version']==os.environ['RELEASE_VERSION']"
+          @{ upstream_tag=$env:RELEASE_TAG; upstream_commit=$release; reviewed_patch=$patch; source_tree=$tree; source_commit=$commit; controller_commit=$env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:GITHUB_WORKSPACE/source-provenance.json"
+      - name: Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Test workspace
+        working-directory: source
+        run: cargo test --workspace --locked
+      - name: Build x64
+        working-directory: source
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Pack unsigned preflight
+        working-directory: source
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory publish, launcher | Out-Null
+          $a = 'target/release'
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles_dialog.dll", LICENSE publish
+          Copy-Item "$a/rustyfiles-launcher.exe" launcher
+          dotnet tool install -g vpk --version 1.2.161
+          $root = (Get-Location).Path
+          # Use the upstream launcher-replacement hook, not upstream SignPath identities or credentials.
+          vpk pack -u rustyfiles -v $env:RELEASE_VERSION -p publish -e rustyfiles.exe --packTitle 'RustyFiles (Himpq fork candidate)' --packAuthors 'RustyFiles contributors; Himpq fork' -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor '#ff6a1a' --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File $root/scripts/vpk-sign.ps1 $root/launcher/rustyfiles-launcher.exe {{file}}"
+          $full = "Releases/rustyfiles-$env:RELEASE_VERSION-full.nupkg"
+          $feed = Get-Content Releases/releases.win.json -Raw | ConvertFrom-Json
+          $asset = @($feed.Assets | Where-Object { $_.Type -ieq 'Full' -and $_.Version -ceq $env:RELEASE_VERSION })
+          if ($asset.Count -ne 1 -or $asset[0].PackageId -cne 'rustyfiles' -or $asset[0].FileName -cne (Split-Path $full -Leaf) -or $asset[0].SHA256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash $full -Algorithm SHA256).Hash -ine $asset[0].SHA256) { throw 'Invalid Velopack full package manifest' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path Releases/rustyfiles-win-Portable.zip))
+          try {
+            $entry = $zip.GetEntry('rustyfiles.exe')
+            if (-not $entry) { throw 'Missing portable launcher' }
+            $tmp = New-TemporaryFile
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp.FullName, $true)
+            if ((Get-FileHash $tmp.FullName).Hash -ne (Get-FileHash launcher/rustyfiles-launcher.exe).Hash) { throw 'Wrong portable launcher' }
+            Remove-Item -LiteralPath $tmp.FullName
+          } finally { $zip.Dispose() }
+          New-Item -ItemType Directory "$env:GITHUB_WORKSPACE/candidate" | Out-Null
+          Copy-Item $full, Releases/rustyfiles-win-Setup.exe, Releases/rustyfiles-win-Portable.zip, Releases/releases.win.json, "$env:GITHUB_WORKSPACE/source-provenance.json" "$env:GITHUB_WORKSPACE/candidate"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-${{ inputs.version }}
+          path: candidate/*
+          if-no-files-found: error
+          retention-days: 14
+  attest-and-draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-${{ inputs.version }}
+          path: candidate
+      - name: Attest the candidate files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: candidate/*
+      - name: Verify the workflow identity and each artifact before the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" == "v$RELEASE_VERSION" && "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]
+          for f in candidate/*; do
+            gh attestation verify "$f" --repo Himpq/rustyfiles --signer-workflow Himpq/rustyfiles/.github/workflows/candidate.yml --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+          (cd candidate && sha256sum * > SHA256SUMS.txt)
+          # Draft-only: candidate-* tags are deliberately not recognized by the updater.
+          # Never overwrite, publish, mark latest, or sign as the upstream publisher.
+          if gh release view "candidate-$RELEASE_TAG" --repo Himpq/rustyfiles >/dev/null 2>&1; then
+            echo 'Candidate already exists; leaving it untouched.'
+            exit 0
+          fi
+          gh release create "candidate-$RELEASE_TAG" candidate/* --repo Himpq/rustyfiles --draft --target "$GITHUB_SHA" --title "Unsigned fork candidate $RELEASE_VERSION" --notes "Automated tests/packaging and GitHub provenance verification passed. Upstream source and exact fork patch are recorded in source-provenance.json. Not Authenticode-signed; not for automatic installation. Candidate tags never enter the updater."
+
