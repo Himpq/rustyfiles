@@ -13,10 +13,11 @@ use velopack::sources::UpdateSource;
 use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
-/// Where the nightly builds are published. A repository of their own: an installed copy reads only the ten newest releases of
-/// [`REPO`], so a build a day there would push the stable release out of that list (and be announced everywhere a release is).
-const NIGHTLY_REPO: &str = "https://github.com/gelenmedya/rustyfiles-nightly";
+pub const REPO: &str = "https://github.com/Himpq/rustyfiles";
+/// Fork candidates follow only the fork, including the Nightly setting. No separate nightly builds are published.
+/// All update downloads and application of cached packages are held until a fork trust verifier is implemented.
+const NIGHTLY_REPO: &str = REPO;
+const FORK_UPDATES_TRUSTED: bool = false;
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -76,7 +77,7 @@ pub fn startup() {
     let pending = asks.then(manager).flatten().and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
     let refused = pending.as_deref().is_some_and(|v| !takes(v));
     VelopackApp::build()
-        .set_auto_apply_on_startup(!refused && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
+        .set_auto_apply_on_startup(FORK_UPDATES_TRUSTED && !refused && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
         .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
@@ -384,6 +385,7 @@ fn test_build_waits() -> bool {
 
 /// The downloaded update that waits for the restart, unless this copy does not take it (any more, see [`takes`]).
 fn waiting_update(um: &UpdateManager) -> Option<VelopackAsset> {
+    if !FORK_UPDATES_TRUSTED { return None; }
     um.get_update_pending_restart().filter(|a| takes(&a.Version))
 }
 
@@ -420,7 +422,7 @@ impl UpdateSource for ChannelSource {
             release_feed(repo, channel, &app.version.to_string(), tags, |url| read_public(url))
         };
         let releases = read(REPO);
-        if self.channel == crate::settings::UpdateChannel::Nightly {
+        if self.channel == crate::settings::UpdateChannel::Nightly && NIGHTLY_REPO != REPO {
             nightly_feed(releases, read(NIGHTLY_REPO))
         } else {
             releases
@@ -428,6 +430,9 @@ impl UpdateSource for ChannelSource {
     }
 
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
+        if !FORK_UPDATES_TRUSTED {
+            return Err(velopack::Error::Other("Fork candidate: update verification is not yet configured".into()));
+        }
         // Each manifest is matched to its v{version} tag below. Even a later click on Download needs no API call or URL cache.
         let repo = if is_nightly(&asset.Version) { NIGHTLY_REPO } else { REPO };
         let url = format!("{repo}/releases/download/v{}/{}", asset.Version, asset.FileName);
@@ -546,7 +551,7 @@ fn release_feed(
         log::warn!("update: cannot read {repo} {latest} ({channel}): {e}");
         unreadable_feed()
     })?;
-    if repo != NIGHTLY_REPO && feed.Assets.iter().any(|a| a.Type.eq_ignore_ascii_case("Delta")) {
+    if (NIGHTLY_REPO == REPO || repo != NIGHTLY_REPO) && feed.Assets.iter().any(|a| a.Type.eq_ignore_ascii_case("Delta")) {
         for tag in tags.iter().filter(|t| *t != latest) {
             match manifest(tag) {
                 Ok(more) => feed.Assets.extend(more.Assets),
@@ -951,6 +956,7 @@ pub fn restart_to_update_saving(cx: &mut gpui::App) {
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced). From the interface, call
 /// [`restart_to_update_saving`].
 pub fn restart_to_update() {
+    if !FORK_UPDATES_TRUSTED { return; }
     // (inside a package the new version would land in the package's private folder: see `applies_update_at_start`)
     if let Some(package) = rf_win::package::full_name() {
         log::warn!("update: not applied, this process runs inside the package {package}");
@@ -1255,9 +1261,21 @@ mod tests {
             .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
+        let body = agent.get("https://api.github.com/repos/Himpq/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
         println!("{} bytes", body.len());
-        assert!(body.contains("releases.win.json"));
+        assert!(serde_json::from_str::<Vec<serde_json::Value>>(&body).is_ok());
+    }
+
+    #[test]
+    fn fork_candidate_never_downloads_unverified_packages() {
+        assert_eq!(super::REPO, "https://github.com/Himpq/rustyfiles");
+        assert_eq!(super::NIGHTLY_REPO, super::REPO);
+        use velopack::sources::UpdateSource;
+        for channel in [crate::settings::UpdateChannel::Stable, crate::settings::UpdateChannel::Canary, crate::settings::UpdateChannel::Nightly] {
+            let source = super::ChannelSource { channel };
+            let err = source.download_release_entry(&velopack::VelopackAsset::default(), std::path::Path::new("not-written.nupkg"), None).unwrap_err();
+            assert!(err.to_string().contains("verification is not yet configured"));
+        }
     }
 
     #[test]
@@ -1270,7 +1288,7 @@ mod tests {
         let atom = format!("<feed><entry>{stable}<content>{beta}</content></entry><entry>{stable}</entry>
             <entry>{beta}</entry><entry>{nightly}</entry><entry><content>{}</content></entry>
             <entry>{}</entry><entry>{}</entry><entry>{}</entry><entry>{}", link("v9.0.0"), link(""),
-            link("../bad"), link("v1.2.0").replace(REPO, super::NIGHTLY_REPO), link("v9.0.1"));
+            link("../bad"), link("v1.2.0").replace(REPO, "https://github.com/gelenmedya/rustyfiles"), link("v9.0.1"));
         assert_eq!(atom_release_tags(REPO, &atom), ["v1.3.5", "v1.3.6-beta.2", "v1.3.6-nightly.20261228.g1234567"]);
         assert!(atom_release_tags(REPO, "<entry><link href='broken></entry>").is_empty());
         assert!(atom_release_tags(REPO, "").is_empty());
