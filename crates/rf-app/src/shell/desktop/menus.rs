@@ -151,8 +151,15 @@ const DESKTOP_MENU_FERRY_BASE: u32 = 10_000;
 const DESKTOP_MENU_LAYOUT: u32 = 100;
 const PICTURE_SCALES: [u8; 11] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150];
 
-fn picture_scale_label(percent: u8, max_percent: u8) -> String {
-    if percent > max_percent { format!("{percent}% → {max_percent}%") } else { format!("{percent}%") }
+/// Show the largest picture that fits just once, including a saved in-between size from another monitor.
+fn picture_scales(max_percent: u8, saved_percent: u8) -> Vec<u8> {
+    let max = max_percent.clamp(50, 150);
+    let mut scales: Vec<u8> = PICTURE_SCALES.iter().copied().filter(|s| *s < max).collect();
+    scales.push(saved_percent.clamp(50, max));
+    scales.push(max);
+    scales.sort_unstable();
+    scales.dedup();
+    scales
 }
 
 /// What a row of the classic menu's View or Sort by does.
@@ -199,7 +206,7 @@ fn classic_subs(ctx: &BgCtx, now: &LayoutNow) -> (Vec<ExtraSub>, Vec<LayoutCmd>)
                 ViewCmd::Size(s) => row(format!("{}\t{}", size_label(s), size_hint(s)), LayoutCmd::Size(s), enabled, dot(now.size == s)),
                 ViewCmd::PictureScale => SubRow::Sub(ExtraSub {
                     label: t!("Simge görseli ölçeği").into(),
-                    rows: PICTURE_SCALES.iter().map(|&s| row(picture_scale_label(s, now.picture_max), LayoutCmd::PictureScale(s), enabled, dot(now.scale == s))).collect(),
+                    rows: picture_scales(now.picture_max, now.scale).into_iter().map(|s| row(format!("{s}%"), LayoutCmd::PictureScale(s), enabled, dot(now.scale.min(now.picture_max) == s))).collect(),
                 }),
                 ViewCmd::Spacing => SubRow::Sub(ExtraSub {
                     label: t!("Simge aralığı").into(),
@@ -434,9 +441,9 @@ impl DesktopView {
             let st = self.store.get();
             (st.icon_size_step(), st.picture_percent(), st.room, st.sort, st.align_to_grid, st.auto_arrange)
         };
-        // Show when the existing tile limits the requested scale, instead of making the icons and labels move.
+        // Only offer one choice for the largest picture that fits the existing tile without moving the name.
         let picture_max = self.tl.filter(|tl| tl.icon > 0).map_or(150, |tl| {
-            ((tl.tile_w.min(tl.label_top()) * 100 + tl.icon / 2) / tl.icon).min(150) as u8
+            ((tl.tile_w.min(tl.label_top()) * 100 + tl.icon / 2) / tl.icon).clamp(50, 150) as u8
         });
         let (undo, redo) = crate::undo::next_labels();
         let ctx = BgCtx {
@@ -509,8 +516,8 @@ impl DesktopView {
                 Row::Sep | Row::More => Item::Separator,
                 Row::Cmd(cmd, enabled) => match cmd {
                     ViewCmd::Size(s) => Item::action(size_label(s), dot(size == s), act(&me, move |v, _, cx| v.set_icon_size(s, cx))).hint(size_hint(s)),
-                    ViewCmd::PictureScale => Item::sub(t!("Simge görseli ölçeği"), MenuIcon::None, PICTURE_SCALES.iter().map(|&s| {
-                        Item::action(picture_scale_label(s, picture_max), dot(scale == s), act(&me, move |v, _, cx| v.set_picture_scale(s, cx)))
+                    ViewCmd::PictureScale => Item::sub(t!("Simge görseli ölçeği"), MenuIcon::None, picture_scales(picture_max, scale).into_iter().map(|s| {
+                        Item::action(format!("{s}%"), dot(scale.min(picture_max) == s), act(&me, move |v, _, cx| v.set_picture_scale(s, cx)))
                     }).collect()),
                     ViewCmd::Spacing => Item::sub(t!("Simge aralığı"), MenuIcon::None, room_items.clone()),
                     ViewCmd::AutoArrange => Item::action(t!("Simgeleri otomatik düzenle"), MenuIcon::None, act(&me, move |v, _, cx| v.set_auto_arrange_mode(!auto, cx))).checked(auto),
@@ -797,7 +804,7 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: it brings gpui's own `test`)
-    use super::{BgCtx, DESKTOP_MENU_LAYOUT, IconSize, LayoutCmd, LayoutNow, Room, SortName, SubMark, SubRow, classic_subs, should_use_classic};
+    use super::{BgCtx, DESKTOP_MENU_LAYOUT, IconSize, LayoutCmd, LayoutNow, PICTURE_SCALES, Room, SortName, SubMark, SubRow, classic_subs, picture_scales, should_use_classic};
 
     #[test]
     fn classic_menu_setting_matrix() {
@@ -809,6 +816,16 @@ mod tests {
         assert!(should_use_classic(true, false, true));
         assert!(should_use_classic(true, true, false));
         assert!(should_use_classic(true, true, true));
+    }
+
+    #[test]
+    fn picture_scales_show_the_largest_size_only_once() {
+        let normal = vec![50, 60, 70, 80, 90, 100, 110, 117];
+        assert_eq!(picture_scales(117, 100), normal);
+        assert_eq!(picture_scales(117, 150), normal, "a previously saved larger scale selects the same largest picture");
+        assert_eq!(picture_scales(117, 115), vec![50, 60, 70, 80, 90, 100, 110, 115, 117]);
+        assert_eq!(picture_scales(120, 120), vec![50, 60, 70, 80, 90, 100, 110, 120]);
+        assert_eq!(picture_scales(150, 150), PICTURE_SCALES);
     }
 
     /// A Discord report, 2026-12-26: Windows' own menu on our desktop has View and Sort by, with the marks where they belong.
@@ -831,7 +848,8 @@ mod tests {
         subs.iter().for_each(|s| flat(&s.rows, &mut rows));
         assert_eq!(rows.len(), does.len());
         assert!(rows.iter().enumerate().all(|(i, r)| r.0 == DESKTOP_MENU_LAYOUT + i as u32), "a row's id is its place in the list");
-        assert!(rows.iter().any(|r| r.1 == "150% → 117%"), "a capped picture scale shows its visible limit");
+        assert_eq!(rows.iter().filter(|r| r.1 == "117%").count(), 1, "the largest picture that fits is offered once");
+        assert!(!rows.iter().any(|r| r.1 == "120%" || r.1 == "150%"), "no choices beyond the visible limit");
         let marked: Vec<LayoutCmd> = rows.iter().zip(&does).filter(|(r, _)| r.2 != SubMark::None).map(|(_, d)| *d).collect();
         use LayoutCmd as C;
         assert_eq!(marked, [C::Size(IconSize::Medium), C::PictureScale(100), C::Room(Room::Normal), C::Align(false), C::ShowIcons(false), C::Sort(SortName::Size)]);
