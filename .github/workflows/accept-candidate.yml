@@ -1,0 +1,18 @@
+name: Isolated genuine candidate acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  attestations: read
+jobs:
+  verify:
+    if: github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify candidate and exercise update/rollback on disposable VM
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/accept-candidate-53240514957.ps1
