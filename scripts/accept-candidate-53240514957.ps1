@@ -17,7 +17,7 @@ $fullName = 'rustyfiles-1.3.6-beta.4-full.nupkg'
 $oldFullName = 'rustyfiles-1.3.5-full.nupkg'
 $full = Join-Path $new.FullName $fullName
 $oldFull = Join-Path $old.FullName $oldFullName
-$oldSetup = Join-Path $old.FullName 'rustyfiles-win-Setup.exe'
+$oldPortable = Join-Path $old.FullName 'rustyfiles-win-Portable.zip'
 $sameFull = Join-Path $officialSame.FullName $fullName
 $sourceSha = 'ec3adf1334ac05b12a4c2baed4990ca429f06c43'
 function Assert-Hash($File,$Hash,$Size) {
@@ -34,7 +34,7 @@ function Test-ForkAttestation([string]$File,[bool]$Accept) {
 }
 & gh run download 53240514957 --repo Himpq/rustyfiles --name candidate-1.3.6-beta.4 --dir $new.FullName
 Check-Gh 'original candidate workflow artifact download'
-& gh release download v1.3.5 --repo gelenmedya/rustyfiles --dir $old.FullName --pattern $oldFullName --pattern 'rustyfiles-win-Setup.exe'
+& gh release download v1.3.5 --repo gelenmedya/rustyfiles --dir $old.FullName --pattern $oldFullName --pattern 'rustyfiles-win-Portable.zip'
 Check-Gh 'official prior release'
 & gh release download v1.3.6-beta.4 --repo gelenmedya/rustyfiles --dir $officialSame.FullName --pattern $fullName
 Check-Gh 'official same version cache fixture'
@@ -42,7 +42,7 @@ Assert-Hash $full '356105522f4653aabd11f2ba82beef60cc41cc3dcb2cb51b8556e2b9536f4
 Assert-Hash (Join-Path $new.FullName 'releases.win.json') '2c0b2011a3d97b99afe882f527b28c1b93cb676b9a32ac724bb9c2c0a59aac25' 268
 Assert-Hash (Join-Path $new.FullName 'source-provenance.json') '97aa9dccf47c26469c979f3f01f5e426ac64c42e9b784d7de857d5d64d5b6e10' 366
 Assert-Hash $oldFull '7e5d37d112e611f3d85892f606a03e7f5ee89a6649a85c0124fca53a6f15a689' 48950242
-Assert-Hash $oldSetup 'a5d15f64d6b2fc692d145aa2e6d9f44713c93ccb385b381b142581f406d195a9' 56845794
+Assert-Hash $oldPortable '36dd7a4bacb038250134dc4ae70440381e5509d9f772e8ca731f799dfd6b97da' 47558847
 Assert-Hash $sameFull '07d3c746fe0aa3a47f456837047300c63951c82f89acbf6e3c0f0a16de84cd0e' 50784905
 Test-ForkAttestation $full $true
 Test-ForkAttestation (Join-Path $new.FullName 'releases.win.json') $true
@@ -84,7 +84,7 @@ function Assert-Installed([string]$Version,[string]$Hash) {
   if ($xml.package.metadata.version -cne $Version -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $Hash) { throw "Installed version/exe mismatch for $Version" }
   if ((Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $sentinelHash) { throw 'Synthetic external state changed' }
 }
-Run-Exe $oldSetup ('--silent --installto "' + $install + '"') 'baseline install'
+[IO.Compression.ZipFile]::ExtractToDirectory($oldPortable,$install)
 Assert-Installed '1.3.5' $oldExeHash
 Write-Host 'BASELINE_INSTALL_PASS'
 $update=Join-Path $install 'Update.exe'
