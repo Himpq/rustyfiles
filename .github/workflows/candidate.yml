@@ -73,20 +73,36 @@ jobs:
           dotnet tool install -g vpk --version 1.2.161
           $root = (Get-Location).Path
           # Use the upstream launcher-replacement hook, not upstream SignPath identities or credentials.
-          vpk pack -u rustyfiles -v $env:RELEASE_VERSION -p publish -e rustyfiles.exe --packTitle 'RustyFiles (Himpq fork candidate)' --packAuthors 'RustyFiles contributors; Himpq fork' -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor '#ff6a1a' --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File $root/scripts/vpk-sign.ps1 $root/launcher/rustyfiles-launcher.exe {{file}}"
+          vpk pack -u rustyfiles -v $env:RELEASE_VERSION -p publish -e rustyfiles.exe --packTitle rustyfiles -r win-x64 -c win --packAuthors 'RustyFiles contributors; Himpq fork' -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor '#ff6a1a' --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File $root/scripts/vpk-sign.ps1 $root/launcher/rustyfiles-launcher.exe {{file}}"
           $full = "Releases/rustyfiles-$env:RELEASE_VERSION-full.nupkg"
           $feed = Get-Content Releases/releases.win.json -Raw | ConvertFrom-Json
           $asset = @($feed.Assets | Where-Object { $_.Type -ieq 'Full' -and $_.Version -ceq $env:RELEASE_VERSION })
-          if ($asset.Count -ne 1 -or $asset[0].PackageId -cne 'rustyfiles' -or $asset[0].FileName -cne (Split-Path $full -Leaf) -or $asset[0].SHA256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash $full -Algorithm SHA256).Hash -ine $asset[0].SHA256) { throw 'Invalid Velopack full package manifest' }
+          if ($asset.Count -ne 1 -or $asset[0].PackageId -cne 'rustyfiles' -or $asset[0].FileName -cne (Split-Path $full -Leaf) -or $asset[0].SHA256 -notmatch '^[0-9a-fA-F]{64}$' -or $asset[0].Size -ne (Get-Item -LiteralPath $full).Length -or (Get-FileHash $full -Algorithm SHA256).Hash -ine $asset[0].SHA256) { throw 'Invalid Velopack full package manifest' }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $expectedLauncherHash = (Get-FileHash launcher/rustyfiles-launcher.exe -Algorithm SHA256).Hash
+          $package = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $full))
+          try {
+            $spec = $package.GetEntry('rustyfiles.nuspec')
+            if (-not $spec) { throw 'Missing embedded package manifest' }
+            $reader = [IO.StreamReader]::new($spec.Open())
+            try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $m = $manifest.package.metadata
+            if ($m.id -cne 'rustyfiles' -or $m.version -cne $env:RELEASE_VERSION -or $m.channel -cne 'win' -or $m.rid -cne 'win-x64' -or $m.machineArchitecture -cne 'x64' -or $m.mainExe -cne 'rustyfiles.exe') { throw 'Wrong embedded package identity, version or architecture' }
+            $stub = $package.GetEntry('lib/app/rustyfiles_ExecutionStub.exe')
+            if (-not $stub -or -not $package.GetEntry('lib/app/rustyfiles.exe')) { throw 'Missing package launcher or main executable' }
+            $stream = $stub.Open()
+            try {
+              if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $expectedLauncherHash) { throw 'Wrong package launcher' }
+            } finally { $stream.Dispose() }
+          } finally { $package.Dispose() }
           $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path Releases/rustyfiles-win-Portable.zip))
           try {
             $entry = $zip.GetEntry('rustyfiles.exe')
             if (-not $entry) { throw 'Missing portable launcher' }
-            $tmp = New-TemporaryFile
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp.FullName, $true)
-            if ((Get-FileHash $tmp.FullName).Hash -ne (Get-FileHash launcher/rustyfiles-launcher.exe).Hash) { throw 'Wrong portable launcher' }
-            Remove-Item -LiteralPath $tmp.FullName
+            $stream = $entry.Open()
+            try {
+              if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $expectedLauncherHash) { throw 'Wrong portable launcher' }
+            } finally { $stream.Dispose() }
           } finally { $zip.Dispose() }
           New-Item -ItemType Directory "$env:GITHUB_WORKSPACE/candidate" | Out-Null
           Copy-Item $full, Releases/rustyfiles-win-Setup.exe, Releases/rustyfiles-win-Portable.zip, Releases/releases.win.json, "$env:GITHUB_WORKSPACE/source-provenance.json" "$env:GITHUB_WORKSPACE/candidate"
