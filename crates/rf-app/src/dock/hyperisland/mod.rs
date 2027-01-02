@@ -62,6 +62,7 @@ struct Hyper {
     hide: Option<Task<()>>,
     /// The alerts' sources (dropped with HyperIsland: nothing is watched while it is off).
     _sources: Option<sources::Sources>,
+    drives: Option<Task<()>>,
     /// The window's rectangle (screen device px): the box the capsule moves in.
     frame: Rect,
     /// The capsule's motion (screen device px) and the scale of its monitor.
@@ -87,6 +88,31 @@ pub(crate) fn on_settings(cx: &mut App) {
         (true, false) => start(cx),
         (false, true) => stop(cx),
         _ => {}
+    }
+    let enabled = want && cx.global::<crate::settings::Settings>().dock_hyperisland_drives;
+    let Some(h) = hyper_mut(cx) else { return };
+    if !enabled {
+        h.drives = None;
+    } else if h.drives.is_none() {
+        let task = cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let watch = cx.background_executor().spawn(async move {
+                rf_win::drive_events::watch(move |letter, label, connected| {
+                    let _ = tx.unbounded_send(Activity::Drive { letter, label, connected });
+                })
+            }).await;
+            let Some(_watch) = watch else {
+                log::warn!("HyperIsland: could not start drive notifications");
+                return;
+            };
+            while let Some(activity) = rx.next().await {
+                cx.update(|cx| apply(Event::Push(activity), cx));
+            }
+        });
+        if let Some(h) = hyper_mut(cx) {
+            h.drives = Some(task);
+        }
     }
 }
 
@@ -120,6 +146,7 @@ fn start(cx: &mut App) {
         timer: None,
         hide: None,
         _sources: None,
+        drives: None,
         frame: none,
         motion: Motion::instant(none, none),
         scale,
@@ -198,6 +225,9 @@ fn target_is_fullscreen(cx: &App) -> bool {
 /// Something happened (from the sources, the islands, the view).
 pub fn apply(event: Event, cx: &mut App) {
     if let Event::Push(ref a) = event {
+        if a.quiet_in_fullscreen() && (host::any_fullscreen(cx) || host::is_peeking(cx) || rf_win::dock::fullscreen::foreground_is_fullscreen()) {
+            return;
+        }
         let hide_music = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_hide_music_fullscreen);
         if hide_music && a.kind() == rules::Kind::Music && rules::suppress_in_fullscreen(a.kind(), target_is_fullscreen(cx), hide_music) {
             return;
@@ -237,6 +267,12 @@ fn seed_of(target: Rect, scale: f32, edge: DockEdge) -> Rect {
 }
 
 /// Shows what the model says: rises, changes size, or shrinks back.
+pub(super) fn entering_fullscreen(cx: &mut App) {
+    if hyper_mut(cx).is_some_and(|h| h.model.dismiss_device_alerts()) {
+        refresh(cx);
+    }
+}
+
 fn refresh(cx: &mut App) {
     refresh_with_notice(None, cx);
 }

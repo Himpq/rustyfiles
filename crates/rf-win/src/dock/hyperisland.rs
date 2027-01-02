@@ -27,6 +27,7 @@ pub enum Activity {
     Language { code: String },
     /// A drive may be pulled out now.
     SafeToRemove { letter: char, label: String },
+    Drive { letter: char, label: String, connected: bool },
     /// The music changed: a new track, or it was paused or played again (any program with a Windows media session: Spotify, a
     /// browser, the Media Player).
     Music { title: String, artist: String, app: String, playing: bool },
@@ -86,6 +87,7 @@ pub enum Kind {
     Power,
     Language,
     SafeToRemove,
+    Drive,
     Music,
     Transfer,
     LockKey,
@@ -93,6 +95,10 @@ pub enum Kind {
 }
 
 impl Activity {
+    pub fn quiet_in_fullscreen(&self) -> bool {
+        matches!(self, Activity::Drive { .. } | Activity::LockKey { .. })
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Activity::Volume { .. } => Kind::Volume,
@@ -101,6 +107,7 @@ impl Activity {
             Activity::Power { .. } => Kind::Power,
             Activity::Language { .. } => Kind::Language,
             Activity::SafeToRemove { .. } => Kind::SafeToRemove,
+            Activity::Drive { .. } => Kind::Drive,
             Activity::Music { .. } => Kind::Music,
             Activity::Transfer { .. } => Kind::Transfer,
             Activity::LockKey { .. } => Kind::LockKey,
@@ -120,7 +127,7 @@ impl Activity {
 pub fn duration_ms(kind: Kind) -> u64 {
     match kind {
         Kind::Volume | Kind::Brightness | Kind::LockKey => 1500,
-        Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove | Kind::Music => 3000,
+        Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove | Kind::Drive | Kind::Music => 3000,
         // (a running operation is updated about once a second, each time with its time again: it stays while it runs)
         Kind::Transfer => 3000,
         Kind::AddOn => 4000,
@@ -159,6 +166,15 @@ pub struct Island {
 }
 
 impl Island {
+    pub fn dismiss_device_alerts(&mut self) -> bool {
+        let before = self.live.len();
+        self.live.retain(|(a, _)| !a.quiet_in_fullscreen());
+        if self.live.is_empty() {
+            self.clear();
+        }
+        self.live.len() != before
+    }
+
     pub fn new() -> Island {
         Island::default()
     }
@@ -362,7 +378,7 @@ pub fn compact_width(kind: Kind) -> f32 {
     match kind {
         Kind::Volume | Kind::Brightness => 220.0,
         Kind::Language => 96.0,
-        Kind::Headset | Kind::Power | Kind::SafeToRemove => 240.0,
+        Kind::Headset | Kind::Power | Kind::SafeToRemove | Kind::Drive => 240.0,
         Kind::Music => 320.0,
         Kind::Transfer | Kind::AddOn => 300.0,
         Kind::LockKey => 180.0,
@@ -384,6 +400,7 @@ pub fn content_width(a: &Activity) -> f32 {
         Activity::Language { code } => chrome + letters(code) * 9.0,
         Activity::Headset { name, battery } => chrome + letters(name) * 7.5 + battery.map_or(0.0, |_| 44.0),
         Activity::Power { percent, low, plugged, .. } => chrome + if *plugged || *low { 92.0 } else { 46.0 } + percent.map_or(0.0, |_| 40.0),
+        Activity::Drive { label, .. } => chrome + 150.0 + letters(label) * 7.5,
         Activity::SafeToRemove { label, .. } => chrome + 90.0 + letters(label) * 6.5,
         Activity::Music { title, artist, .. } => chrome + letters(title) * 7.5 + letters(artist) * 6.5 + 24.0,
         Activity::AddOn(n) => chrome + (letters(&n.title) * 7.5).max(letters(&n.app) * 6.5 + n.subtitle.as_deref().map_or(0.0, |s| 10.0 + letters(s) * 6.5)),
@@ -399,7 +416,7 @@ pub fn content_width(a: &Activity) -> f32 {
 pub fn expanded_height(kind: Kind) -> f32 {
     match kind {
         Kind::Volume | Kind::Brightness | Kind::LockKey => 96.0,
-        Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove => 120.0,
+        Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove | Kind::Drive => 120.0,
         // (the words, the track's bar and the buttons)
         Kind::Music => 160.0,
         Kind::Transfer | Kind::AddOn => 120.0,
@@ -471,6 +488,21 @@ pub fn suppress_in_fullscreen(kind: Kind, full_screen: bool, hide_music_fullscre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_screen_dismisses_drive_and_lock_alerts_but_keeps_transfers() {
+        let mut island = Island::new();
+        let transfer = copying(0.2);
+        island.push(transfer.clone(), 0);
+        island.push(Activity::LockKey { key: LockKey::Num, on: true }, 1);
+        let drive = Activity::Drive { letter: 'E', label: "Photos".into(), connected: true };
+        assert_eq!(duration_ms(drive.kind()), 3000);
+        island.push(drive, 2);
+        assert!(island.dismiss_device_alerts());
+        assert_eq!(island.compact(), Some(&transfer));
+        assert!(island.minimal().is_none());
+        assert!(!island.dismiss_device_alerts());
+    }
 
     fn copying(pct: f32) -> Activity {
         Activity::Transfer { title: "Copying 3 items".into(), fraction: Some(pct), state: TransferState::Running }

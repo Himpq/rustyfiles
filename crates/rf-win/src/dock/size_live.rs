@@ -94,6 +94,12 @@ const WIDEST_LEFT: f32 = 388.0;
 /// The right island without its tray strip, dock units (the usual clock lines).
 const RIGHT_BASE: f32 = 280.0;
 
+/// Reserve the widest usual side controls and their clearances, independently of the tray's own width.
+pub(crate) fn tray_side_reserve() -> f32 {
+    use crate::dock::{layout, tray_strip};
+    WIDEST_LEFT + RIGHT_BASE + 2.0 * layout::MARGIN_SIDE + layout::MIN_GAP + 2.0 * tray_strip::SEP_GAP + tray_strip::SEP_W + 4.0
+}
+
 /// The biggest size a screen `work_width` logical px wide can hold: the larger of `permille` and the range's smallest is cut so that the
 /// two side islands, at their widest (the left one with its weather, the right one with a full tray strip), their margins to the screen
 /// and the least gap between them still fit. Only the sides are counted, the middle island has always been the one that gives way on a

@@ -13,13 +13,6 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::PCWSTR;
 
-/// `key` opened for its notifications. `None`: there is no such key.
-fn open_key(hive: isize, key: &str) -> Option<HKEY> {
-    let w = crate::wide::wide(key);
-    let mut hkey = HKEY::default();
-    unsafe { RegOpenKeyExW(HKEY(hive as *mut _), PCWSTR(w.as_ptr()), None, KEY_NOTIFY, &mut hkey) }.is_ok().then_some(hkey)
-}
-
 pub struct RegWatch {
     stop: HANDLE,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -29,7 +22,6 @@ pub struct RegWatch {
 unsafe impl Send for RegWatch {}
 
 struct Armed {
-    hive: isize,
     key: &'static str,
     hkey: HKEY,
     event: HANDLE,
@@ -68,14 +60,18 @@ pub fn watch_hive_keys(keys: &[(HKEY, &'static str)], subtree: bool, on_change: 
             let stop = HANDLE(stop_raw as *mut _);
             let mut armed: Vec<Armed> = Vec::new();
             for (hive, key) in keys {
-                let Some(hkey) = open_key(hive, key) else { continue };
+                let w = crate::wide::wide(key);
+                let mut hkey = HKEY::default();
+                if unsafe { RegOpenKeyExW(HKEY(hive as *mut _), PCWSTR(w.as_ptr()), None, KEY_NOTIFY, &mut hkey) }.is_err() {
+                    continue;
+                }
                 let Ok(event) = (unsafe { CreateEventW(None, false, false, PCWSTR::null()) }) else {
                     unsafe {
                         let _ = RegCloseKey(hkey);
                     }
                     continue;
                 };
-                armed.push(Armed { hive, key, hkey, event });
+                armed.push(Armed { key, hkey, event });
             }
             let arm = |a: &Armed| unsafe {
                 // THREAD_AGNOSTIC: the notification does not die with the thread that asked for it
@@ -83,10 +79,10 @@ pub fn watch_hive_keys(keys: &[(HKEY, &'static str)], subtree: bool, on_change: 
                 r.is_ok()
             };
             armed.retain(|a| arm(a));
-            if !stop.is_invalid() {
-                while !armed.is_empty() {
-                    let mut handles: Vec<HANDLE> = armed.iter().map(|a| a.event).collect();
-                    handles.push(stop);
+            if !armed.is_empty() && !stop.is_invalid() {
+                let mut handles: Vec<HANDLE> = armed.iter().map(|a| a.event).collect();
+                handles.push(stop);
+                loop {
                     let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                     let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
                     if i >= armed.len() {
@@ -95,23 +91,7 @@ pub fn watch_hive_keys(keys: &[(HKEY, &'static str)], subtree: bool, on_change: 
                     let key = armed[i].key;
                     let again = dispatch(i, &mut |i| arm(&armed[i]), &mut |_| on_change(key));
                     if !again {
-                        // the key was deleted. Made anew under the same name it is watched again; otherwise this one goes and the
-                        // others stay (one deleted key ended the watch of all of them: a new wallpaper then showed only after F5)
-                        if let Some(hkey) = open_key(armed[i].hive, key) {
-                            unsafe {
-                                let _ = RegCloseKey(armed[i].hkey);
-                            }
-                            armed[i].hkey = hkey;
-                            if arm(&armed[i]) {
-                                continue;
-                            }
-                        }
-                        log::info!("registry watch: {key} can't be watched any more");
-                        let gone = armed.remove(i);
-                        unsafe {
-                            let _ = RegCloseKey(gone.hkey);
-                            let _ = CloseHandle(gone.event);
-                        }
+                        break;
                     }
                 }
             }
@@ -174,7 +154,7 @@ mod tests {
         let again = dispatch(3, &mut |i| { log.borrow_mut().push(format!("arm {i}")); true }, &mut |i| log.borrow_mut().push(format!("call {i}")));
         assert!(again);
         assert_eq!(*log.borrow(), ["arm 3", "call 3"], "a change made while the callback runs must still be seen");
-        // a key that cannot be armed again still reports this change, and tells the loop that the key is gone
+        // a key that cannot be armed again still reports this change, and tells the loop to stop
         let called = std::cell::Cell::new(false);
         assert!(!dispatch(0, &mut |_| false, &mut |_| called.set(true)));
         assert!(called.get());

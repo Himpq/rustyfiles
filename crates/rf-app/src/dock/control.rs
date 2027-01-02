@@ -160,6 +160,7 @@ pub struct Keys {
     pub autohide_delay: u8,
     pub autohide_slide: bool,
     pub start_main_only: bool,
+    pub hide_secondary_buttons: bool,
     pub calendar_url: String,
     pub reveal_delay: u8,
     pub opaque: bool,
@@ -189,6 +190,9 @@ pub struct Keys {
     pub scroll_volume_overall: bool,
     pub scroll_volume_step: u8,
     pub hyperisland_lock_keys: bool,
+    pub stable_hover: bool,
+    pub game_mode: bool,
+    pub hyperisland_drives: bool,
     pub hyperisland_hide_music_fullscreen: bool,
     pub preview_middle_close: bool,
     pub middle_click_end_task: bool,
@@ -242,6 +246,9 @@ pub struct Keys {
     pub other_size: u8,
     /// The compact tray: the running dock lays its tray strip out again.
     pub tray_compact: bool,
+    pub tray_icon_gap: u8,
+    pub tray_icon_size: u8,
+    pub tray_visible_count: u8,
     /// The tray in two rows: the same.
     pub tray_two_rows: bool,
     pub tray_chevron_left: bool,
@@ -270,6 +277,7 @@ pub struct Keys {
     /// The space between the bottom dock's left island and the apps, when they are centred together (issue 971) or the apps are on
     /// the left (issue 3158): the islands are laid out again.
     pub left_centre: Option<u8>,
+    pub balance: (bool, [u8; 4]),
     pub merge_left: bool,
     /// The previews and the menu of the middle island's icons: read from the file when they are asked for.
     pub hover_previews: bool,
@@ -392,6 +400,7 @@ impl Keys {
             autohide_delay: s.dock_autohide_delay,
             autohide_slide: s.dock_autohide_slide,
             start_main_only: s.dock_start_main_only,
+            hide_secondary_buttons: s.dock_hide_secondary_buttons,
             calendar_url: s.dock_calendar_url.clone(),
             reveal_delay: s.dock_reveal_delay,
             opaque: s.dock_opaque,
@@ -420,6 +429,9 @@ impl Keys {
             scroll_volume_overall: s.dock_scroll_volume_overall,
             scroll_volume_step: s.dock_scroll_volume_step,
             hyperisland_lock_keys: s.dock_hyperisland_lock_keys,
+            stable_hover: s.dock_stable_hover,
+            game_mode: s.dock_game_mode,
+            hyperisland_drives: s.dock_hyperisland_drives,
             hyperisland_hide_music_fullscreen: s.dock_hyperisland_hide_music_fullscreen,
             preview_middle_close: s.dock_preview_middle_close,
             middle_click_end_task: s.dock_middle_click_end_task,
@@ -460,6 +472,9 @@ impl Keys {
             other_same: s.dock_other_same,
             other_size: s.dock_other_size,
             tray_compact: s.dock_tray_compact,
+            tray_icon_gap: s.dock_tray_icon_gap,
+            tray_icon_size: s.dock_tray_icon_size,
+            tray_visible_count: s.dock_tray_visible_count,
             tray_two_rows: s.dock_tray_two_rows,
             tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
@@ -480,6 +495,7 @@ impl Keys {
             pins_left: s.dock_pins_left,
             apps_left: s.dock_apps_left,
             left_centre: (s.dock_left_centre || s.dock_apps_left).then_some(s.dock_left_centre_space),
+            balance: (s.dock_balance, [s.dock_gap_left, s.dock_gap_right, s.dock_shrink_left, s.dock_shrink_right]),
             merge_left: s.dock_merge_left,
             hover_previews: s.dock_hover_previews,
             hyperisland: s.dock_hyperisland,
@@ -756,6 +772,9 @@ pub struct MenuSettings {
     status_hidden: Vec<String>,
     show_desktop: bool,
     tray_compact: bool,
+    tray_icon_gap: u8,
+    tray_icon_size: u8,
+    tray_visible_count: u8,
     tray_two_rows: bool,
     tray_chevron_left: bool,
     tray_all_icons: bool,
@@ -774,6 +793,9 @@ impl MenuSettings {
             status_hidden: s.dock_status_hidden.clone(),
             show_desktop: s.dock_show_desktop,
             tray_compact: s.dock_tray_compact,
+            tray_icon_gap: s.dock_tray_icon_gap,
+            tray_icon_size: s.dock_tray_icon_size,
+            tray_visible_count: s.dock_tray_visible_count,
             tray_two_rows: s.dock_tray_two_rows,
             tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
@@ -791,6 +813,9 @@ impl MenuSettings {
         s.dock_status_hidden = self.status_hidden;
         s.dock_show_desktop = self.show_desktop;
         s.dock_tray_compact = self.tray_compact;
+        s.dock_tray_icon_gap = self.tray_icon_gap;
+        s.dock_tray_icon_size = self.tray_icon_size;
+        s.dock_tray_visible_count = self.tray_visible_count;
         s.dock_tray_two_rows = self.tray_two_rows;
         s.dock_tray_chevron_left = self.tray_chevron_left;
         s.dock_tray_all_icons = self.tray_all_icons;
@@ -854,6 +879,7 @@ mod tests {
     fn the_menus_settings_travel_to_the_main_app() {
         let mut dock = Settings::default();
         dock.dock_magnify = crate::settings::DockMagnify::Full;
+        dock.dock_tray_visible_count = 12;
         dock.dock_autohide = !dock.dock_autohide;
         dock.dock_labels = !dock.dock_labels;
         dock.dock_status_hidden = vec!["network".to_string()];

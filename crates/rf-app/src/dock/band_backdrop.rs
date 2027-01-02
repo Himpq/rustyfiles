@@ -139,6 +139,7 @@ struct BackdropHost {
     /// True after switching to Off while a backdrop is visible: retracts smoothly to 0.0 and then tears down `BackdropHost`.
     stopping: bool,
     anim_alive: bool,
+    pausing_secondary: bool,
     anim_task: Option<Task<()>>,
     _right_clicks: Task<()>,
     _double_clicks: Task<()>,
@@ -146,6 +147,12 @@ struct BackdropHost {
 }
 
 impl Global for BackdropHost {}
+
+pub(super) fn merged_glass_on(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<BackdropHost>().is_some_and(|h| h.mons.iter().any(|m| {
+        m.mon == mon && m.style == Style::MergeBar && m.last.use_glass && m.progress >= 0.999
+    }))
+}
 
 fn me(cx: &mut App) -> Option<&mut BackdropHost> {
     if cx.has_global::<BackdropHost>() { Some(cx.global_mut::<BackdropHost>()) } else { None }
@@ -319,7 +326,7 @@ pub(super) fn on_settings(cx: &mut App) {
         .is_some_and(|s| {
             !s.desktop_only
                 && ((!s.dock_unified && s.dock_maximized_backdrop.is_on())
-                    || (s.dock_unified && !s.dock_opaque && !s.dock_performance && !remote_plain && crate::settings::glass_available()))
+                    || (s.dock_unified && !s.dock_opaque && !s.dock_performance && !crate::settings::dock_game_active() && !remote_plain && crate::settings::glass_available()))
         });
     match lifecycle_action(want_on, cx.has_global::<BackdropHost>()) {
         LifecycleAction::Start => start_running(cx),
@@ -375,6 +382,7 @@ fn start_running(cx: &mut App) {
         mons: Vec::new(),
         stopping: false,
         anim_alive: false,
+        pausing_secondary: false,
         anim_task: None,
         _right_clicks: right_clicks,
         _double_clicks: double_clicks,
@@ -385,6 +393,7 @@ fn start_running(cx: &mut App) {
 
 fn stop_live(cx: &mut App) {
     ON.store(false, Ordering::Relaxed);
+    rf_win::glass::pause_dock(Vec::new());
     VSYNC_ON.store(false, Ordering::Release);
     band_backdrop::clear_right_click();
     band_backdrop::clear_double_click();
@@ -696,9 +705,17 @@ pub(super) fn refresh(cx: &mut App) {
     host::sync_island_effects(&effects, cx);
     host::sync_merged_islands(&handovers, cx);
 
+    let pause = if need_anim { (Vec::new(), Vec::new()) } else { host::secondary_glass_to_pause(cx) };
+    let pausing = !pause.0.is_empty();
+    let sync_pause = me(cx).is_some_and(|h| std::mem::replace(&mut h.pausing_secondary, pausing) || pausing);
     host::on_message_loop(cx, move || {
         if ON.load(Ordering::Relaxed) {
             band_backdrop::sync(&specs);
+            if sync_pause {
+                let (monitors, mut handles) = pause;
+                handles.extend(band_backdrop::glass_handles(&monitors));
+                rf_win::glass::pause_dock(handles);
+            }
         }
     });
 
@@ -837,6 +854,7 @@ fn sync_animator(wanted: bool, cx: &mut App) {
 pub(super) fn stop(cx: &mut App) {
     super::snow_strip::stop(cx);
     let was_on = ON.swap(false, Ordering::Relaxed) || cx.has_global::<BackdropHost>();
+    rf_win::glass::pause_dock(Vec::new());
     VSYNC_ON.store(false, Ordering::Release);
     if !was_on {
         return;

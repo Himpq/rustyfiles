@@ -51,6 +51,7 @@ pub mod dock;
 mod desktop_peek;
 pub mod docs;
 pub mod drives;
+pub mod drive_events;
 pub mod encoding;
 #[cfg(windows)]
 pub mod emoji;

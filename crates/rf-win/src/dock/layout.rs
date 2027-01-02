@@ -573,6 +573,44 @@ pub fn placement_area_on_edge(work: Rect, band: Option<Rect>, monitor: Rect, edg
     edge_axes_back(placement_area(edge_axes(work, edge), band.map(|b| edge_axes(b, edge)), edge_axes(monitor, edge)), edge)
 }
 
+/// Keep the apps centred until one side runs out of space. Start may follow the apps, but never past the screen margin.
+pub fn balanced_apps(work: Rect, scale: f32, side_scale: f32, widths: Widths, tall: bool, edge: DockEdge, follow: bool, gaps: [u8; 4]) -> Islands {
+    let mut row = islands_sized_on_edge(work, scale, side_scale, widths, tall, edge, false, None);
+    let [left, right, shrink_left, shrink_right] = gaps;
+    let min_gap = |gap: u8, shrink| px(f32::from(gap.saturating_sub(shrink)), scale);
+    let lo = row.left.right + min_gap(left, shrink_left);
+    let hi = row.right.left - min_gap(right, shrink_right);
+    let width = px(widths.middle, scale).max(0).min((hi - lo).max(0));
+    let x = (work.left + (work.width() - width) / 2).clamp(lo, (hi - width).max(lo));
+    row.middle.left = x;
+    row.middle.right = x + width;
+    if follow {
+        let dx = (x - px(f32::from(left), scale) - row.left.right).max(0);
+        row.left.left += dx;
+        row.left.right += dx;
+    }
+    row
+}
+
+#[test]
+fn apps_use_the_gap_before_moving_off_centre() {
+    let work = Rect::from_xywh(-1000, 0, 1000, 800);
+    let place = |left, middle, right, gaps| balanced_apps(work, 1.0, 1.0, Widths { left, middle, right }, true, DockEdge::Bottom, true, gaps);
+    let gaps = [32, 32, 24, 24];
+    let a = place(100.0, 500.0, 220.0, gaps);
+    assert_eq!(a.middle.left, -750);
+    assert_eq!(a.middle.left - a.left.right, 32);
+    assert_eq!(a.right.left - a.middle.right, 18);
+    let b = place(220.0, 500.0, 100.0, gaps);
+    assert_eq!(b.middle.left, -750);
+    assert_eq!(b.middle.left - b.left.right, 18);
+    assert_eq!(place(100.0, 500.0, 220.0, [32, 32, 24, 0]).middle.left, -764);
+    assert_eq!(place(220.0, 500.0, 100.0, [32, 32, 0, 24]).middle.left, -736);
+    let full = place(200.0, 900.0, 200.0, [8, 8, 96, 96]);
+    assert_eq!(full.left.right, full.middle.left);
+    assert_eq!(full.middle.right, full.right.left);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

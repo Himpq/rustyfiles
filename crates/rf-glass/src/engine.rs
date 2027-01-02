@@ -695,6 +695,7 @@ struct Win {
     care: Care,
     /// The app marked this window as one whose glass may freeze while it is not in front (`set_freezable`).
     freezable: bool,
+    dock_paused: bool,
     /// Frozen: seen, not in front, asked to freeze and with a picture. Not worked for (see `Win::active`).
     frozen: bool,
     /// When the window was last in front or under the pointer.
@@ -705,9 +706,6 @@ struct Win {
     idle_since: Option<Instant>,
     /// When the window last drew from a backdrop it looked at (a window that is not in front draws at most `rest::BEHIND_FPS` times a second).
     last_draw: Option<Instant>,
-    /// What this window's backdrops take, and what one of every window takes together (`rest::cost_gap`).
-    cost: rest::Cost,
-    load: Duration,
 }
 
 impl Win {
@@ -736,20 +734,19 @@ impl Win {
             stale: true,
             care: Care::Front,
             freezable: false,
+            dock_paused: false,
             frozen: false,
             last_front: None,
             had_picture: false,
             idle_since: None,
             last_draw: None,
-            cost: rest::Cost::default(),
-            load: Duration::ZERO,
         }
     }
 
     /// Whether anybody can see this glass: it is shown, not hidden under other windows and not frozen. Only an active window is
     /// prepared, drawn, read back and counted when the engine decides what to capture and how long to wait.
     fn active(&self) -> bool {
-        self.visible && !self.covered && !self.frozen
+        self.visible && !self.covered && !self.frozen && !(self.dock_paused && self.presented.is_some())
     }
 
     /// Freezes the glass (`true`) or lets it follow the screen again. Thawing means drawing at once from a fresh backdrop, whatever
@@ -787,6 +784,9 @@ impl Win {
     /// another program) would otherwise get a frost drawn 20 times a second while its edge moves 60 times. It is treated as in front for
     /// `rest::HOLD` from now on, and a frozen window thaws.
     fn geometry_changed(&mut self, g: WinGeo, now: Instant) {
+        if self.dock_paused {
+            self.presented = None;
+        }
         self.geo = Some(g);
         self.restale();
         // A window that moves is in view (its owner is dragging it), and it reads a new part of the screen at every step.
@@ -837,13 +837,19 @@ impl Win {
         self.shape_changed.is_some_and(|t| now.saturating_duration_since(t) < SHAPE_ACTIVE)
     }
 
-    /// How long a new backdrop still has to wait because the card is slow (`rest::cost_gap`); `None` when it does not. A window that
-    /// changed its size never waits: its picture would be stretched or cut meanwhile.
-    fn cost_wait(&self, now: Instant) -> Option<Duration> {
-        if !self.stale || self.geo.zip(self.presented).is_none_or(|(g, p)| (g.w, g.h) != (p.geo.w, p.geo.h)) {
-            return None;
+    // The unified bar covers the islands. Keep sampling their brightness at the rate the dock reads it.
+    // A lens draws outside the clip, and the first clear frame must reach the compositor.
+    fn tone_only(&self) -> bool {
+        self.effects.clip_rect == Some([0.0; 4]) && !self.lenses.occupied()
+            && self.presented.is_some_and(|p| p.effects.clip_rect == Some([0.0; 4]) && p.lenses.n == 0)
+    }
+
+    fn draw_wait(&self, now: Instant, gap: Duration) -> Option<Duration> {
+        let elapsed = self.last_draw.map(|t| now.saturating_duration_since(t));
+        if self.tone_only() {
+            return rest::draw_wait(Care::Behind, true, elapsed, gap.max(Duration::from_millis(250)));
         }
-        rest::cost_gap(self.care, self.load).checked_sub(now.saturating_duration_since(self.last_draw?)).filter(|d| !d.is_zero())
+        if self.shape_moving(now) { None } else { rest::draw_wait(self.care, self.stale, elapsed, gap) }
     }
 
     /// Whether a draw that is waiting may take its turn now. `rest::draw_due`, and a window whose shape is moving always may: every
@@ -858,8 +864,7 @@ impl Win {
     /// the display's rate for the length of the animation (about a quarter of a second), as a window that moves has it
     /// (`geometry_changed`).
     fn draw_due(&self, now: Instant, gap: Duration) -> bool {
-        self.shape_moving(now)
-            || rest::draw_due(self.care, self.stale, self.last_draw.map(|t| now.saturating_duration_since(t)), gap) && self.cost_wait(now).is_none()
+        self.draw_wait(now, gap).is_none()
     }
 
     /// Whether a lens is on its way while the window has to wait for its new backdrop (`held`: by its own rate, or because the capture
@@ -1034,9 +1039,6 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
                 super::set_luma(w.hwnd, luma);
             }
             w.stale = false;
-            if !first_draw {
-                w.cost.note(t0.elapsed());
-            }
             (prepared, read.hash)
         }
     };
@@ -1045,7 +1047,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
     let t1 = Instant::now();
     w.stats.prep += t1 - t0;
     let now = Presented { hash, geo: g, look, lenses, effects: w.effects };
-    if w.presented == Some(now) {
+    if w.presented == Some(now) || (!first_draw && w.tone_only()) {
         gfx.r.unbind();
         w.stats.skipped += 1;
         return Ok(Drawn::Skipped);
@@ -1381,11 +1383,6 @@ impl Engine {
                         unsafe {
                             let _ = DwmFlush();
                         }
-                        // Discard any mirror frame captured before this window's exclusion committed so static
-                        // islands cannot keep their own plain fill as the glass backdrop (#3394).
-                        for m in self.mons.values_mut() {
-                            m.resume();
-                        }
                     }
                 }
                 let w = self.wins.entry(hwnd).or_insert_with(|| Win::new(hwnd, opts));
@@ -1406,6 +1403,9 @@ impl Engine {
                 if let Some(w) = self.wins.get_mut(&hwnd)
                     && w.effects != effects
                 {
+                    if w.tone_only() && effects.clip_rect != Some([0.0; 4]) {
+                        w.restale();
+                    }
                     w.effects = effects;
                     w.shape_changed = Some(Instant::now());
                     w.dirty = true;
@@ -1457,6 +1457,20 @@ impl Engine {
                 }
             }
             Cmd::ExtrasChanged => self.excl.set_extras(super::extras_snapshot()),
+            Cmd::PauseDock(handles) => {
+                for w in self.wins.values_mut() {
+                    let pause = handles.contains(&w.hwnd);
+                    if w.dock_paused == pause {
+                        continue;
+                    }
+                    w.dock_paused = pause;
+                    if !pause {
+                        w.restale();
+                        w.last_draw = None;
+                    }
+                    log::info!("glass: dock paused={pause} hwnd={}", w.hwnd);
+                }
+            }
             Cmd::Freezable { hwnd, on } => {
                 if let Some(w) = self.wins.get_mut(&hwnd) {
                     w.freezable = on;
@@ -1477,9 +1491,8 @@ impl Engine {
         let gap = rest::gap_for(rest::behind_fps());
         self.wins
             .values()
-            // (a window whose shape is moving is not held back: `Win::draw_due`)
-            .filter(|w| w.active() && w.dirty && !w.shape_moving(now))
-            .filter_map(|w| rest::draw_wait(w.care, w.stale, w.last_draw.map(|t| now.saturating_duration_since(t)), gap).max(w.cost_wait(now)))
+            .filter(|w| w.active() && w.dirty)
+            .filter_map(|w| w.draw_wait(now, gap))
             .min()
     }
 
@@ -2132,12 +2145,8 @@ impl Engine {
         } else {
             log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
-        set_mode(CaptureMode::Affinity);
-        self.finish_use_affinity(failure);
-    }
-
-    fn finish_use_affinity(&mut self, failure: bool) {
         self.mode = CaptureMode::Affinity;
+        set_mode(CaptureMode::Affinity);
         self.session_retry = failure.then(|| SessionRetry::new(Instant::now()));
         if failure {
             log::info!("glass: a capture session will be tried again in {} s, and every {} s after the first minutes", super::retry::PAUSES[0].as_secs(), super::retry::LAST_PAUSE.as_secs());
@@ -2152,11 +2161,6 @@ impl Engine {
         }
         for h in super::extras_snapshot() {
             let _ = super::set_affinity(h, true);
-        }
-        // Flush DWM so newly applied exclusions commit before sync_monitors() opens Desktop Duplication
-        // and captures the first frame (#3394).
-        unsafe {
-            let _ = DwmFlush();
         }
         if self.reveal.is_none() {
             self.reveal = AffinityReveal::start();
@@ -2499,10 +2503,6 @@ impl Engine {
         }
         if switched_any {
             self.prune_unused_gfx();
-        }
-        let load = if rest::rules_on() { self.wins.values().filter(|w| w.active()).map(|w| w.cost.now()).sum() } else { Duration::ZERO };
-        for w in self.wins.values_mut() {
-            w.load = load;
         }
     }
 
@@ -3051,6 +3051,34 @@ mod tests {
         geo.maximized = true;
         assert_eq!(geo.window_look(p, false), p);
         assert_eq!(geo.window_look(p, true), LookParams { refraction: 0.0, ..p });
+    }
+
+    #[test]
+    fn pausing_the_other_dock_releases_its_monitor_and_resumes_with_fresh_pixels() {
+        let mut e = idle_engine(CaptureMode::Session);
+        e.wins.insert(1, settled_window(1, geo_at(0, 0, 400, 80, 1)));
+        e.wins.insert(2, settled_window(2, geo_at(400, 0, 400, 80, 2)));
+        e.command(Cmd::PauseDock(vec![2]));
+        assert!(e.wanted_monitors().contains(&1));
+        assert!(!e.wanted_monitors().contains(&2));
+        e.command(Cmd::PauseDock(vec![]));
+        assert!(e.wins[&2].active() && e.wins[&2].stale && e.wins[&2].dirty);
+        assert!(!e.wins[&1].dirty);
+    }
+
+    #[test]
+    fn a_clear_island_samples_tone_until_its_glass_returns() {
+        let mut w = settled_window(1, geo_at(0, 0, 400, 80, 1));
+        let now = Instant::now();
+        w.last_draw = Some(now);
+        w.shape_changed = Some(now);
+        w.effects.clip_rect = Some([0.0; 4]);
+        assert!(w.draw_due(now, Duration::ZERO));
+        w.presented.as_mut().unwrap().effects = w.effects;
+        assert!(!w.draw_due(now + Duration::from_millis(249), Duration::ZERO));
+        assert!(w.draw_due(now + Duration::from_millis(250), Duration::ZERO));
+        w.effects.clip_rect = None;
+        assert!(w.draw_due(now, Duration::ZERO));
     }
 
     /// A window that is shown, measured, drawn and at rest.
@@ -3882,59 +3910,6 @@ mod tests {
         super::super::forget(live);
     }
 
-    fn primary_dup_monitor(has_image: bool) -> Option<(isize, Monitor)> {
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
-        let adapter = unsafe { factory.EnumAdapters1(0).ok()? };
-        let luid = unsafe { adapter.GetDesc1().ok()? }.AdapterLuid;
-        let output = unsafe { adapter.EnumOutputs(0).ok()? };
-        let hmon = unsafe { output.GetDesc().ok()? }.Monitor.0 as isize;
-        let mut mon = unsafe { Monitor::open(hmon, luid).ok()? };
-        if let Monitor::Dup(ref mut d) = mon {
-            d.has_image = has_image;
-        }
-        Some((hmon, mon))
-    }
-
-    /// Attaching a new window while Desktop Duplication is active must resume existing DupMonitors so a stale
-    /// pre-exclusion mirror cannot be reused as the new window's backdrop (#3394).
-    #[test]
-    fn attaching_a_new_window_in_affinity_mode_resumes_existing_dup_monitors() {
-        let Some((hmon, mon)) = primary_dup_monitor(true) else { return };
-        let mut e = idle_engine(CaptureMode::Affinity);
-        e.mons.insert(hmon, mon);
-        assert!(e.mons[&hmon].has_image());
-
-        // New window attaches while Affinity is active and not revealing: monitor must be resumed (has_image cleared).
-        e.command(Cmd::Attach { hwnd: 0x7e57_3394, opts: GlassOptions::window(true) });
-        assert!(!e.mons[&hmon].has_image(), "new attach must invalidate pre-exclusion dup mirror");
-
-        // Re-attaching an already-known window (is_new == false) must not churn the monitor.
-        if let Some(Monitor::Dup(d)) = e.mons.get_mut(&hmon) {
-            d.has_image = true;
-        }
-        e.command(Cmd::Attach { hwnd: 0x7e57_3394, opts: GlassOptions::window(false) });
-        assert!(e.mons[&hmon].has_image(), "updating an existing window must not reset dup mirror");
-
-        // While revealing for snip capture, attaching must not flush or resume.
-        e.reveal_until = Some(Instant::now() + Duration::from_secs(1));
-        e.command(Cmd::Attach { hwnd: 0x7e57_3395, opts: GlassOptions::window(true) });
-        assert!(e.mons[&hmon].has_image(), "attach during reveal must leave dup mirror alone");
-    }
-
-    /// Switching to Desktop Duplication clears existing monitors and switches to Affinity mode before any new capture opens (#3394).
-    #[test]
-    fn use_affinity_clears_monitors_and_switches_mode() {
-        let mut e = idle_engine(CaptureMode::Session);
-        if let Some((hmon, mon)) = primary_dup_monitor(true) {
-            e.mons.insert(hmon, mon);
-            assert!(!e.mons.is_empty());
-        }
-        e.finish_use_affinity(false);
-        assert_eq!(e.mode, CaptureMode::Affinity);
-        assert!(e.mons.is_empty(), "existing monitors must be cleared before reopening under Affinity");
-        assert!(e.session_retry.is_none());
-    }
     #[test]
     fn pre_measure_skips_hidden_windows_when_the_previous_turn_just_measured() {
         assert!(!super::needs_pre_measure(false, false, false));

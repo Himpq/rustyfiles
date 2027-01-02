@@ -734,6 +734,10 @@ fn destroy_win(w: Win) {
     list().retain(|x| x.hwnd != w.hwnd);
 }
 
+pub fn glass_handles(monitors: &[u32]) -> Vec<isize> {
+    list().iter().filter(|w| w.kind == SurfaceKind::Glass && monitors.contains(&w.mon)).map(|w| w.hwnd).collect()
+}
+
 /// Synchronises the native backdrop windows to match `want` (at most one per monitor). Cheap no-op when nothing changed.
 pub fn sync(want: &[Spec]) {
     let have: Vec<Win> = list().clone();

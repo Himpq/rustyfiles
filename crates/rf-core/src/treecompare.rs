@@ -23,10 +23,9 @@
 //! folder) names, however many files the trees hold, and [`Outcome::peak_pending`] says how many it held. The caller decides
 //! what it keeps of what is found.
 
-#[cfg(test)]
 use std::collections::HashMap;
 
-use crate::panecompare::{self, ContentChecks, ContentPair, Item, Mark};
+use crate::panecompare::{self, ContentChecks, ContentPair, Item, Mark, name_key};
 
 /// The left or the right tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,7 +84,7 @@ impl Default for Options {
 /// An item that differs: its marks as [`panecompare`] gives them, on the side or sides that have it.
 #[derive(Clone, Copy, Debug)]
 pub struct Found<'a> {
-    /// The path under the roots made of the names' [`panecompare::name_key`]s joined by `\`: the same on both sides.
+    /// The path under the roots made of the names' [`name_key`]s joined by `\`: the same on both sides.
     pub key: &'a str,
     /// The path under the left root, in the left side's own names; `None` when the left side has no such item.
     pub left: Option<&'a str>,
@@ -163,7 +162,7 @@ fn join(parent: &str, name: &str) -> String {
 
 /// The key (as [`Found::key`] has it) of the item `name` in the folder whose key is `parent`.
 pub fn child_key(parent: &str, name: &str) -> String {
-    join(parent, &panecompare::name_key_cow(name))
+    join(parent, &name_key(name))
 }
 
 /// The key of the folder `dir` under `root` ("" for the root itself), or `None` when `dir` is not under `root`.
@@ -263,15 +262,9 @@ fn level(
     let l = list_side(source, Side::Left, &left_rel, out)?;
     let r = list_side(source, Side::Right, &right_rel, out)?;
     let (li, ri): (Vec<Item>, Vec<Item>) = (l.iter().map(as_item).collect(), r.iter().map(as_item).collect());
-    // each name's key is made once here and shared by the contents pairs, the comparison and the reporting below, which each
-    // used to remake every key (and build their own map of the right side by it)
-    let (left_keys, right_keys) = (panecompare::name_keys(&li), panecompare::name_keys(&ri));
-    let right_index = panecompare::right_index(&right_keys);
     let mut checks = ContentChecks::new();
     if opts.contents {
-        let pairs = panecompare::content_pairs_with_keys(&li, &ri, &left_keys, &right_index, &ContentChecks::new());
-        checks = ContentChecks::with_capacity(pairs.len());
-        for pair in pairs {
+        for pair in panecompare::content_pairs(&li, &ri, &ContentChecks::new()) {
             if cancelled() {
                 out.cancelled = true;
                 break;
@@ -280,8 +273,7 @@ fn level(
             match source.same_content(&left, &join(&right_rel, &pair.right_name), &pair) {
                 Ok(Some(same)) => {
                     out.files_read += 1;
-                    let checked = pair.checked(same);
-                    checks.insert(pair.key, checked);
+                    checks.insert(pair.key.clone(), pair.checked(same));
                 }
                 Ok(None) => {
                     out.cancelled = true;
@@ -291,26 +283,29 @@ fn level(
             }
         }
     }
-    let c = panecompare::compare_with_keys(&li, &ri, &left_keys, &right_keys, &right_index, &checks, &|_| false);
+    let c = panecompare::compare(&li, &ri, &checks);
     let mut frame = Frame { differs: c.left.summary.total() + c.right.summary.total() > 0, pending: Vec::new(), left: left_rel, right: right_rel, key };
-    for (t, k) in l.iter().zip(&left_keys) {
-        let other = right_index.get(k.as_str()).map(|&at| &r[at]);
-        let (lm, rm) = (c.left.by_key.get(k.as_str()).copied(), c.right.by_key.get(k.as_str()).copied());
+    let right_by_key: HashMap<String, &TreeItem> = r.iter().map(|t| (name_key(&t.name), t)).collect();
+    for t in &l {
+        let k = name_key(&t.name);
+        let other = right_by_key.get(&k).copied();
+        let (lm, rm) = (c.left.by_key.get(&k).copied(), c.right.by_key.get(&k).copied());
         if lm.is_some() || rm.is_some() {
             let right = other.map(|o| join(&frame.right, &o.name));
-            found(&Found { key: &join(&frame.key, k), left: Some(&join(&frame.left, &t.name)), right: right.as_deref(), left_mark: lm, right_mark: rm });
+            found(&Found { key: &join(&frame.key, &k), left: Some(&join(&frame.left, &t.name)), right: right.as_deref(), left_mark: lm, right_mark: rm });
         } else if let Some(o) = other.filter(|o| t.dir && o.dir) {
             if t.link || o.link {
                 out.links_not_entered += 1;
             } else {
-                frame.pending.push(Child { left: t.name.clone(), right: o.name.clone(), key: k.clone() });
+                frame.pending.push(Child { left: t.name.clone(), right: o.name.clone(), key: k });
             }
         }
     }
-    for (t, k) in r.iter().zip(&right_keys) {
-        if c.right.by_key.get(k.as_str()) == Some(&Mark::Unique) {
+    for t in &r {
+        let k = name_key(&t.name);
+        if c.right.by_key.get(&k) == Some(&Mark::Unique) {
             let right = join(&frame.right, &t.name);
-            found(&Found { key: &join(&frame.key, k), left: None, right: Some(&right), left_mark: None, right_mark: Some(Mark::Unique) });
+            found(&Found { key: &join(&frame.key, &k), left: None, right: Some(&right), left_mark: None, right_mark: Some(Mark::Unique) });
         }
     }
     // (walked in the order listed: `walk` takes them from the end)

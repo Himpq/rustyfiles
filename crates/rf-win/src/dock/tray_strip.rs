@@ -3,7 +3,7 @@
 //! lands, which click a pointer or a key means, and how the keyboard walks the strip and the panel. All of it pure and tested; the one
 //! call into Windows at the end only asks for the foreground.
 //!
-//! THE STRIP is a row of cells, [`CELL`] logical px wide (the 16 px picture centred in it), at the left end of the right island's
+//! THE STRIP is a row of cells, [`cell_w`] logical px wide (the 16 px picture centred in it), at the left end of the right island's
 //! content, then a chevron cell, then a thin separator, then the island's own symbols. As many cells as fit [`strip_limit`], the rest
 //! (and the icons the user hid) are in the overflow panel the chevron opens. The island is anchored at the right edge of the screen,
 //! so it grows to the LEFT by [`Layout::extra_width`] and everything that was there stays where it was.
@@ -24,23 +24,28 @@ pub const CELL: f32 = 24.0;
 /// mod that sets "Tray icon width: 18": "Been using these mod and it makes tray compact").
 pub const CELL_COMPACT: f32 = 18.0;
 
-/// Whether the tray is compact (Settings > Dock). One strip in one process: the app sets it when it reads its settings
-/// ([`set_compact`]) and everything that places a cell asks [`cell_w`].
-static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(8);
 
-/// A cell's width for the setting.
-pub const fn cell_width_for(compact: bool) -> f32 {
-    if compact { CELL_COMPACT } else { CELL }
+fn effective_gap(compact: bool, gap: u8) -> u8 {
+    if compact { (CELL_COMPACT - ICON) as u8 } else { gap.min(32) }
 }
 
-/// Sets the compact tray on or off. True when that changed something (the strip has to be laid out again).
-pub fn set_compact(on: bool) -> bool {
-    COMPACT.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+static ICON_SIZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(16);
+
+pub fn icon_size() -> f32 {
+    f32::from(ICON_SIZE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// A cell's width now, logical px.
+pub fn set_spacing(compact: bool, gap: u8, size: u8) -> bool {
+    let size = size.clamp(12, 24);
+    let changed = ICON_SIZE.swap(size, std::sync::atomic::Ordering::Relaxed) != size;
+    let next = effective_gap(compact, gap);
+    GAP.swap(next, std::sync::atomic::Ordering::Relaxed) != next || changed
+}
+
+/// Drawing, hit testing and the overflow limit all use this width.
 pub fn cell_w() -> f32 {
-    cell_width_for(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
+    icon_size() + f32::from(GAP.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 // Two rows (issue 34: "compact is too small on a wide screen", two rows at the normal size, as Windows 7's taller taskbar had): the
@@ -90,7 +95,7 @@ pub const fn strip_height_for(rows: usize) -> f32 {
 
 /// The strip block's height now.
 pub fn strip_h() -> f32 {
-    strip_height_for(rows())
+    rows() as f32 * cell_height_for(rows()).max(icon_size())
 }
 
 /// How many columns `n` cells take in `rows` rows.
@@ -108,7 +113,10 @@ pub fn cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
 
 /// Cell `j`'s box now.
 pub fn cell_box(j: usize) -> [f32; 4] {
-    cell_box_for(j, rows(), cell_w())
+    let mut b = cell_box_for(j, rows(), cell_w());
+    b[3] = b[3].max(icon_size());
+    b[1] = (j % rows()) as f32 * b[3];
+    b
 }
 
 /// Cell `j`'s box in the strip block when `chevron` may stand to the left of the icons (issue 6354).
@@ -156,6 +164,15 @@ pub fn hit_chevron_box(visible: usize) -> [f32; 4] {
 
 /// The most room the strip block (cells and chevron) may take, logical px.
 pub const MAX_STRIP_W: f32 = 240.0;
+/// Maximum count offered in the visible count setting; width may make fewer fit.
+pub const MAX_VISIBLE_ICONS: u8 = 24;
+/// The configurable strip may grow wider than the old 240px cap, but must leave the normal side controls room.
+/// All values are in side-island units along the dock's edge, including on a vertical dock.
+pub fn configured_strip_limit(axis: f32) -> f32 {
+    let reserved = super::size_live::tray_side_reserve();
+    (axis * 0.25).min(axis - reserved).max(CHEVRON_W)
+}
+
 /// The island's padding before its first item (the same number as `rf-app`'s `plan::SIDE_PAD`; a test there keeps them equal).
 pub const SIDE_PAD: f32 = 8.0;
 /// Space on each side of the thin separator after the strip.
@@ -213,12 +230,18 @@ impl Layout {
 /// something: an icon that did not fit, or one the user hid. An [`UNCAPPED`] limit is the all icons switch: every present icon stands
 /// in the strip even one that was never placed there and nothing waits in the panel so there is no chevron.
 pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
+    layout_counted(all, hidden, limit, usize::MAX)
+}
+
+/// Count is a second limit, independent of cell width. Hidden icons and icons beyond either limit retain their order.
+/// The existing all-icons switch overrides both limits and the user's hidden flags.
+pub fn layout_counted(all: &[usize], hidden: &[bool], limit: f32, visible_count: usize) -> Layout {
     if all.is_empty() {
         return Layout::default();
     }
     let is_hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
-    let cap = capacity(limit);
     let show_all = limit.is_infinite();
+    let cap = if show_all { usize::MAX } else { capacity(limit).min(visible_count) };
     let visible: Vec<usize> = all.iter().copied().filter(|&i| show_all || !is_hidden(i)).take(cap).collect();
     let overflow: Vec<usize> = if show_all {
         Vec::new()
@@ -235,7 +258,7 @@ pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
 pub fn cell_rect_for(glass: Rect, scale: f32, j: usize, chevron: bool, left: bool) -> Rect {
     // (each cell rounded on its own and added up, as the strip always was)
     let r = rows();
-    let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
+    let (w, h) = (px(cell_w(), scale), px(cell_height_for(r).max(icon_size()), scale));
     let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
     let lead = if chevron && left { px(CHEVRON_W, scale) } else { 0 };
     Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + lead + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
@@ -344,7 +367,7 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
             // the nearer side
             let block_top = g.glass.top + (g.glass.height() - px(strip_h(), g.scale)) / 2;
             let col = ((x - origin).max(0) / cell) as usize;
-            let row = usize::from(y >= block_top + px(CELL_H2, g.scale));
+            let row = usize::from(y >= block_top + px(CELL_H2.max(icon_size()), g.scale));
             let after = (x - origin).max(0) % cell > cell / 2;
             col * rows + row + usize::from(after)
         };
@@ -450,7 +473,10 @@ mod picture_size_tests {
     /// process and is not flipped here: other tests of this file lay strips out at the same time.)
     #[test]
     fn a_compact_cell_is_narrower_and_still_holds_the_picture() {
-        assert_eq!((super::cell_width_for(false), super::cell_width_for(true)), (super::CELL, super::CELL_COMPACT));
+        let width = |compact, gap| super::ICON + f32::from(super::effective_gap(compact, gap));
+        assert_eq!((width(false, 8), width(true, 8)), (super::CELL, super::CELL_COMPACT));
+        assert_eq!((width(false, 0), width(false, 32), width(false, 255)), (16.0, 48.0, 48.0));
+        assert_eq!(width(true, 16), super::CELL_COMPACT);
         assert!(super::CELL_COMPACT >= super::ICON + 2.0 && super::CELL_COMPACT < super::CELL);
         // (what the same room holds: a third more icons)
         let room = 240.0 - super::CHEVRON_W;
@@ -1138,6 +1164,41 @@ mod tests {
         assert_eq!(strip_limit(1280.0), 240.0);
         assert_eq!(strip_limit(800.0), 200.0);
         assert_eq!(strip_limit(40.0), CHEVRON_W, "never below the chevron");
+    }
+
+    #[test]
+    fn visible_count_limits_pinned_icons_without_reordering_hidden_icons() {
+        let all = ids(20);
+        let mut hidden = vec![false; 20];
+        hidden[2] = true;
+        let limit = configured_strip_limit(1920.0);
+        assert!(limit > MAX_STRIP_W);
+        let six = layout_counted(&all, &hidden, limit, 6);
+        assert_eq!(six.visible, vec![0, 1, 3, 4, 5, 6]);
+        let twelve = layout_counted(&all, &hidden, limit, 12);
+        assert_eq!(twelve.visible, vec![0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(twelve.overflow, vec![2, 13, 14, 15, 16, 17, 18, 19]);
+        assert!(twelve.block_width() <= limit);
+        let narrow = layout_counted(&all, &hidden, 120.0, 12);
+        assert_eq!(narrow.visible.len(), 4);
+        let zero = layout_counted(&all, &hidden, limit, 0);
+        assert!(zero.visible.is_empty() && zero.chevron);
+        assert_eq!(zero.overflow, all);
+        assert_eq!(layout_counted(&all, &hidden, UNCAPPED, 0).visible, all);
+    }
+
+    #[test]
+    fn configurable_width_reserves_other_controls_along_either_axis() {
+        let reserve = super::super::size_live::tray_side_reserve();
+        for axis in [720.0f32, 841.0, 1024.0, 1366.0, 1920.0, 2560.0] {
+            let cap = configured_strip_limit(axis);
+            assert!(cap >= CHEVRON_W);
+            if axis >= reserve + CHEVRON_W {
+                assert!(cap + reserve <= axis);
+                assert!(cap <= axis * 0.25);
+            }
+        }
+        assert_eq!(configured_strip_limit(reserve + 120.0), 120.0);
     }
 
     #[test]

@@ -256,7 +256,7 @@ fn icon_of(a: &Activity) -> L {
         Activity::Power { plugged: true, .. } => L::BatteryPlugged,
         Activity::Power { .. } => L::BatteryLow,
         Activity::Language { .. } => L::Keyboard,
-        Activity::SafeToRemove { .. } => L::Usb,
+        Activity::SafeToRemove { .. } | Activity::Drive { .. } => L::Usb,
         Activity::Music { .. } => L::Music,
         Activity::Transfer { state: TransferState::Running, .. } => L::Copy,
         Activity::Transfer { state: TransferState::Done, .. } => L::CircleCheck,
@@ -289,6 +289,11 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
         Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
         Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
         Activity::Language { code } => (code.clone(), None, None),
+        Activity::Drive { letter, label, connected } => {
+            let title = if *connected { t!("Sürücü bağlandı") } else { t!("Sürücü çıkarıldı") };
+            let name = if label.is_empty() { format!("{letter}:") } else { format!("{letter}: {label}") };
+            (title.to_string(), Some(name), None)
+        }
         Activity::SafeToRemove { letter, label } => (t!("Çıkarılabilir").to_string(), Some(format!("{label} ({letter}:)")), None),
         Activity::Music { title, artist, .. } => (title.clone(), (!artist.is_empty()).then(|| artist.clone()), None),
         // (running with a count: the percent at the end of its bar, the title before it, see `capsule`)

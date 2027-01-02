@@ -256,6 +256,8 @@ pub struct MiddleIsland {
     /// A refresh is running; a change that arrives meanwhile makes it run once more.
     refreshing: bool,
     dirty: bool,
+    /// Re-read the task list when the pointer leaves a deferred layout.
+    stable_watch: Option<gpui::Task<()>>,
     /// The icon the pointer is on (for the hover preview), and where the items lie AT REST (logical px from the island's left edge): a
     /// preview or a menu is anchored on the icon's rest centre, which does not move while the icons grow and shrink under the pointer
     /// (a preview opens 400 ms after the pointer came, when the bell is still easing in, and the pointer then goes into the preview, so
@@ -415,6 +417,7 @@ impl MiddleIsland {
             seen_order: Vec::new(),
             refreshing: false,
             dirty: false,
+            stable_watch: None,
             hover_ix: None,
             vol_hud: None,
             vol_rest: (String::new(), 0.0),
@@ -626,7 +629,17 @@ impl MiddleIsland {
             items.retain(|i| !matches!(i, DockItem::App(a) if !a.pinned && !a.running() && left.iter().any(|l| l.key == a.key || l.launch == a.launch)));
         }
         left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only));
-        self.set_left_pins(left, cx);
+        let changed_layout = !same_item_positions(&items, &self.items);
+        let hold_layout = changed_layout && cx.try_global::<Settings>().is_some_and(|s| s.dock_stable_hover)
+            && hit::pointer_over_window(self.glass.borrow().hwnd()) == Some(true);
+        if hold_layout {
+            self.watch_stable_layout(cx);
+            items = self.items.iter().map(|old| {
+                items.iter().find(|new| same_item_identity(old, new)).unwrap_or(old).clone()
+            }).collect();
+        } else {
+            self.set_left_pins(left, cx);
+        }
         let wanting = wanting_attention(&items);
         let attention_changed = wanting != self.wanting;
         if attention_changed {
@@ -926,6 +939,30 @@ impl MiddleIsland {
         ) {
             self.finish_pointer_left(notify, cx);
         }
+    }
+
+    /// Refresh after the pointer leaves so a task cannot move under a click.
+    fn watch_stable_layout(&mut self, cx: &mut Context<Self>) {
+        if self.stable_watch.is_some() {
+            return;
+        }
+        self.stable_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LEAVE_WATCH_EVERY).await;
+                let keep = this.update(cx, |me, cx| {
+                    let enabled = cx.try_global::<Settings>().is_some_and(|s| s.dock_stable_hover);
+                    if enabled && hit::pointer_over_window(me.glass.borrow().hwnd()) == Some(true) {
+                        return true;
+                    }
+                    me.stable_watch = None;
+                    me.refresh(cx);
+                    false
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Collapses magnification and clears hover/freeze state when the pointer leaves the island.
@@ -1609,21 +1646,9 @@ impl MiddleIsland {
         });
         let Some(launch) = launch else { return };
         let name = app.name.clone();
-        let window = rf_win::switcher::mru::last_used_first(&app.windows).first().copied();
         std::thread::spawn(move || {
-            match rf_win::dock::launch::open_files(&launch, &files) {
-                Ok(true) => {}
-                // (an app that opens no files: its window comes forward, as a click on its icon brings it)
-                Ok(false) => {
-                    log::info!("dock: {name} opens no files");
-                    match window {
-                        Some(hwnd) => rf_win::dock::launch::activate(hwnd),
-                        None => {
-                            let _ = rf_win::dock::launch::start(&launch);
-                        }
-                    }
-                }
-                Err(e) => log::warn!("dock: {name} could not open the dropped files: {e:#}"),
+            if let Err(e) = rf_win::dock::launch::open_files(&launch, &files) {
+                log::warn!("dock: {name} could not open the dropped files: {e:#}");
             }
         });
         cx.notify();
@@ -1695,6 +1720,10 @@ impl MiddleIsland {
 
     /// A click on an app: what it does is `model::click_action`'s, how the icon answers is `feedback::answer`'s.
     fn click_app(&mut self, ix: usize, mut app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
+        if self.stable_watch.is_some() && app.running() && !app.windows.iter().any(|&h| rf_win::window::exists(h)) {
+            log::debug!("dock: the task under the pointer has closed");
+            return;
+        }
         self.target_for_click(&mut app, cx);
         let action = super::actions::click_action(&app, cx);
         // (an app that is not running and cannot be started: nothing to do, as before)
@@ -2128,6 +2157,19 @@ fn same_item(a: &DockItem, b: &DockItem) -> bool {
         (DockItem::Place(a), DockItem::Place(b)) => a == b,
         _ => false,
     }
+}
+
+fn same_item_identity(a: &DockItem, b: &DockItem) -> bool {
+    match (a, b) {
+        (DockItem::App(a), DockItem::App(b)) => a.key == b.key && a.pinned == b.pinned && (!a.pinned || a.launch == b.launch),
+        (DockItem::Place(a), DockItem::Place(b)) => a == b,
+        (DockItem::Separator, DockItem::Separator) => true,
+        _ => false,
+    }
+}
+
+fn same_item_positions(a: &[DockItem], b: &[DockItem]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_item_identity(a, b))
 }
 
 /// The name a placeholder takes its letter from.
@@ -3894,6 +3936,16 @@ mod tests {
         assert!(host.contains("d.tucked || d.fullscreen"), "away is tucked or full-screen");
         assert!(host.contains("visibility_changed"), "a visibility change re-tells at once");
         assert!(text.contains("pub fn visibility_changed"), "the middle island re-tells on a visibility change");
+    }
+
+    #[test]
+    fn task_positions_follow_identity_and_keep_window_updates() {
+        use rf_win::dock::{DockItem, Place};
+        let places = [DockItem::Place(Place::Downloads), DockItem::Place(Place::RecycleBin)];
+        assert!(super::same_item_positions(&places, &places));
+        let reversed = [places[1].clone(), places[0].clone()];
+        assert!(!super::same_item_positions(&places, &reversed));
+        assert!(!super::same_item_positions(&places, &places[..1]));
     }
 
     #[test]

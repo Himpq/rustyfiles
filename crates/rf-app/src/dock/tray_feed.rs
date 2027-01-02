@@ -616,7 +616,11 @@ impl Feed {
         // (a click from the keyboard carries the icon's corner as `at`: the engine anchors those events at `icon_top_left`)
         let req = ClickRequest { id, event: host_event(click.kind), cursor: at, icon_top_left: at, opts: click_options(click.kind) };
         let outcome = port.click(&req, owner);
-        log::debug!("tray feed: click {:?} -> {:?}", click.kind, outcome);
+        if matches!(click.kind, ClickKind::Left | ClickKind::LeftDouble) {
+            log::info!("tray feed: click {:?} -> {:?}", click.kind, outcome);
+        } else {
+            log::debug!("tray feed: click {:?} -> {:?}", click.kind, outcome);
+        }
         icon_was_there(outcome)
     }
 

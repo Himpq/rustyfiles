@@ -667,7 +667,7 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
     }
     rows.push(link_row(p, "set-found-discord", L::Users, t!("Discord'da sorun"), None, |_, _| open_url(DISCORD_URL)));
     // (Windows' catalogue is read once in the background: until then there is nothing to show, and the next keystroke has it)
-    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::ParsedQuery::new(crate::quick_search::fold(query)), &|_| 0).into_iter().take(3).collect();
+    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::fold(query), &|_| 0).into_iter().take(3).collect();
     if windows.is_empty() {
         crate::settings_rows::warm();
     } else {
@@ -836,7 +836,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
                 crate::dock::parts_status::poll(cx);
             }
             // (the weather-from-position card is part of the page, directly under the weather city's row: `dock_page::page`)
-            crate::dock_page::page(p, s, Some(size), Some(side), Some(opacity))
+            crate::dock_page::page(p, s, Some(size), Some(side), Some(opacity), Some(cx))
         }
         Page::Desktop => crate::desktop_page::page(p, s),
         Page::Layout => layout(p, s, cx),
@@ -10670,7 +10670,7 @@ fn query_value(v: &str) -> String {
     }
     out
 }
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const RELEASES_URL: &str = "https://github.com/Himpq/rustyfiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -11599,7 +11599,7 @@ mod search_tests {
     fn noted_on_the_dock_page(s: &Settings, p: &Palette) -> Vec<Found> {
         COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
         COLLECT_AT.with(|a| a.set((Sub::DockGeneral, None)));
-        let _ = crate::dock_page::page(p, s, None, None, None);
+        let _ = crate::dock_page::page(p, s, None, None, None, None);
         COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
     }
 

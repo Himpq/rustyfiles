@@ -96,8 +96,6 @@ pub enum SystemEvent {
     LayoutChanged,
     /// The light / dark theme or the accent colour changed. Read [`crate::accent`] again.
     ThemeChanged,
-    /// Windows announced a new wallpaper (`WM_SETTINGCHANGE` with `SPI_SETDESKWALLPAPER`). Read it again.
-    WallpaperSet,
     /// A full-screen application came to the front on the primary monitor (`true`) or left it (`false`).
     Fullscreen(bool),
     /// A window focus or size change arrived that may affect full-screen state on a secondary monitor
@@ -179,6 +177,12 @@ static APPBAR_HELD: AtomicBool = AtomicBool::new(false);
 /// scale, so that a change of a monitor that is not the primary one (its scale, its resolution, its place) reaches the host too. Off, the
 /// tick looks at the primary monitor only, as it always did.
 static WATCH_ALL: AtomicBool = AtomicBool::new(false);
+/// The Dock needs foreground changes on other monitors even when it has no dock there.
+static WATCH_GAME: AtomicBool = AtomicBool::new(false);
+
+pub fn watch_game_fullscreen(on: bool) {
+    WATCH_GAME.store(on, Ordering::Relaxed);
+}
 
 /// Switches the look at every monitor on or off (the host: a dock on every monitor is wanted).
 pub fn watch_all_monitors(on: bool) {
@@ -1412,7 +1416,7 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                 FS_CHECK_QUEUED.store(false, Ordering::Release);
                 // (another window came to the front: the islands are looked at too)
                 super::island::put_back_on_top();
-                if !check_fullscreen(ctx) && WATCH_ALL.load(Ordering::Relaxed) {
+                if !check_fullscreen(ctx) && (WATCH_ALL.load(Ordering::Relaxed) || WATCH_GAME.load(Ordering::Relaxed)) {
                     ctx.emit(SystemEvent::FullscreenHint);
                 }
                 LRESULT(0)
@@ -1452,8 +1456,6 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             WM_SETTINGCHANGE => {
                 if wp.0 == SPI_SETWORKAREA {
                     schedule_layout(ctx);
-                } else if crate::desktop::wallwatch::is_wallpaper_setting_change(wp.0) {
-                    ctx.emit(SystemEvent::WallpaperSet);
                 } else if wp.0 == 0 && lp.0 != 0 {
                     // a named setting: "ImmersiveColorSet" is the theme or the accent, "TraySettings" the Windows taskbar's own
                     let name = windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default();

@@ -162,80 +162,11 @@ pub(super) fn gap_for(fps: f64) -> Duration {
     if fps > 0.0 && fps.is_finite() { Duration::from_secs_f64(1.0 / fps) } else { Duration::ZERO }
 }
 
-/// What the last backdrops of a window took, from the copy of the screen to the read back. The read back waits for the graphics card, so
-/// this is the card's time (and its queue's, when something else keeps it busy) without a query of its own.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Cost {
-    last: [Duration; 3],
-    at: usize,
-}
-
-impl Cost {
-    pub(super) fn note(&mut self, took: Duration) {
-        self.last[self.at] = took;
-        self.at = (self.at + 1) % self.last.len();
-    }
-
-    /// The shortest of the last three: one slow backdrop (a new texture, a card that woke up) is not a slow card. Zero until there are three.
-    pub(super) fn now(&self) -> Duration {
-        self.last.into_iter().min().unwrap_or_default()
-    }
-}
-
-/// The longest a slow card makes a window wait for its next backdrop.
-pub(super) const COST_GAP_MAX: Duration = Duration::from_secs(1);
-
-/// The time a window leaves between two backdrops because of what they cost: `load` is what one backdrop of every glass window that is
-/// worked for takes together.
-///
-/// WHY. The rates above are fixed, so a card on which a backdrop takes 20 ms was asked for all it has and the whole desktop stuttered
-/// (people with weak cards, and anyone while a render keeps the card busy). With this the glass takes at most a quarter of the time while
-/// it is in front and a tenth while it is not, and a slow card shows a less fresh frost. A backdrop under 5 ms (in front at 60 a second,
-/// behind at 20) changes nothing.
-pub(super) fn cost_gap(care: Care, load: Duration) -> Duration {
-    let rests = if care == Care::Front { 3 } else { 9 };
-    (load * rests).min(COST_GAP_MAX)
-}
-
 /// Whether a window of `hwnd` (as its root owner `own_root`) is in front when the foreground window has the root owner `fg_root`. The
 /// foreground window may be a popup the window owns, or the window may be a popup of the foreground window (a menu that is open): the
 /// same root owner. Zero is no window.
 pub(super) fn is_front(own_root: isize, fg_root: isize) -> bool {
     own_root != 0 && own_root == fg_root
-}
-
-#[cfg(test)]
-mod cost_tests {
-    use super::*;
-
-    const fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
-
-    #[test]
-    fn one_slow_backdrop_is_not_a_slow_card() {
-        let mut c = Cost::default();
-        c.note(ms(90));
-        c.note(ms(90));
-        assert_eq!(c.now(), Duration::ZERO, "two are not enough to say");
-        c.note(ms(2));
-        assert_eq!(c.now(), ms(2));
-        for _ in 0..3 {
-            c.note(ms(30));
-        }
-        assert_eq!(c.now(), ms(30), "three in a row are");
-        c.note(ms(1));
-        assert_eq!(c.now(), ms(1), "and one quick one ends it");
-    }
-
-    #[test]
-    fn a_quick_card_keeps_the_rates_and_a_slow_one_rests() {
-        assert!(cost_gap(Care::Front, ms(5)) <= Duration::from_secs_f64(1.0 / 60.0));
-        assert!(cost_gap(Care::Behind, ms(5)) <= gap_for(BEHIND_FPS));
-        assert_eq!(cost_gap(Care::Front, ms(20)), ms(60));
-        assert_eq!(cost_gap(Care::Behind, ms(20)), ms(180));
-        assert_eq!(cost_gap(Care::Behind, ms(900)), COST_GAP_MAX);
-    }
 }
 
 #[cfg(test)]

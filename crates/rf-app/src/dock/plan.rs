@@ -110,6 +110,9 @@ pub fn merged_gap() -> f32 {
 
 /// The leading row's length in dock units, both at startup and after its content changes (issue 1939).
 pub(super) fn left_length(home: bool, search: rf_win::dock::monitors::Search, vertical: bool, merged: bool, temp: Option<&str>, condition: Option<&str>) -> f32 {
+    if buttons_hidden(home) {
+        return 0.0;
+    }
     if merged {
         let shown = shown_search(search);
         let show_logo = vertical || home || secondary_logo(shown);
@@ -191,6 +194,9 @@ pub const SEARCH_BUTTON: f32 = LOGO;
 /// A secondary monitor's left island: the logo and the search (a field, or a button on a narrow monitor), no weather (the weather is
 /// the primary monitor's). Dock units.
 pub fn left_width_secondary(search: rf_win::dock::monitors::Search) -> f32 {
+    if buttons_hidden(false) {
+        return 0.0;
+    }
     let shown = shown_search(search);
     match shown {
         Some(s) if !secondary_logo(shown) => width_without_logo(s),
@@ -209,6 +215,16 @@ pub fn remembered_width(reported: f32, wanted: f32, taken: bool) -> f32 {
 /// "Start only on the main screen" (`Settings::dock_start_main_only`, issue 907), as the dock process runs it (set from the settings
 /// by the host, like the search's mode).
 static START_MAIN_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static HIDE_SECONDARY_BUTTONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_hide_secondary_buttons(on: bool) {
+    HIDE_SECONDARY_BUTTONS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn buttons_hidden(home: bool) -> bool {
+    !home && HIDE_SECONDARY_BUTTONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn set_start_main_only(on: bool) {
     START_MAIN_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -474,6 +490,9 @@ pub fn right_width_secondary(clock_width: f32, bell: bool) -> f32 {
 pub fn secondary_lengths(vertical: bool, search: rf_win::dock::monitors::Search, clock_width: f32, bell: bool) -> (f32, f32) {
     if !vertical {
         return (left_width_secondary(search), right_width_secondary(clock_width, bell));
+    }
+    if buttons_hidden(false) {
+        return (0.0, right_width_secondary(CLOCK_H, bell));
     }
     let button = if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 };
     (2.0 * SIDE_PAD + LOGO + button, right_width_secondary(CLOCK_H, bell))

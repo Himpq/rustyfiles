@@ -145,6 +145,14 @@ pub(super) fn pins_extra(n: usize) -> f32 {
 
 /// The island's width with `pins` launchers at its right end, on the home dock and on the others alike (issue 3072).
 fn island_width(base: f32, pins: usize) -> f32 {
+    row_width(base, pins, false)
+}
+
+pub(super) fn row_width(base: f32, pins: usize, merged: bool) -> f32 {
+    if base == 0.0 && pins > 0 {
+        let pad = if merged { plan::MERGED_PAD } else { plan::SIDE_PAD };
+        return pad + pins_extra(pins) + plan::left_trailing_pad(merged);
+    }
     base + pins_extra(pins)
 }
 
@@ -157,6 +165,14 @@ fn pin_boxes_from(base: f32, pins: usize) -> Vec<[f32; 4]> {
 }
 
 impl LeftIsland {
+    fn buttons(&self, vertical: bool) -> (Option<Search>, bool) {
+        if plan::buttons_hidden(self.mon.is_home()) {
+            return (None, false);
+        }
+        let search = plan::shown_search(self.search);
+        (search, vertical || self.mon.is_home() || plan::secondary_logo(search))
+    }
+
     pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, city: &str, location: bool, content: Content, cx: &mut Context<Self>) -> Self {
         let mut me = LeftIsland {
             glass,
@@ -226,8 +242,7 @@ impl LeftIsland {
             return 0.0;
         }
         let vertical = super::host::vertical(cx);
-        let shown = plan::shown_search(self.search);
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let (shown, show_logo) = self.buttons(vertical);
         let button = vertical || shown == Some(Search::Button);
         let icons = usize::from(show_logo) + usize::from(shown.is_some() && button);
         icons as f32 * (plan::MERGED_ICON - icon)
@@ -239,8 +254,7 @@ impl LeftIsland {
             return 0.0;
         }
         let vertical = super::host::vertical(cx);
-        let shown = plan::shown_search(self.search);
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let (shown, show_logo) = self.buttons(vertical);
         let button = vertical || shown == Some(Search::Button);
         let base_icon = Self::merged_icon_size(sq_icon);
         let slot_w = if compact { base_icon } else { plan::MERGED_ICON };
@@ -629,7 +643,9 @@ impl LeftIsland {
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let vertical = super::host::vertical(cx);
         let point = if vertical { (point.1, point.0) } else { point };
-        let controls = if vertical {
+        let controls = if plan::buttons_hidden(self.mon.is_home()) {
+            self.pin_boxes(cx)
+        } else if vertical {
             let mut c = super::empty::left_controls_secondary(Search::Button);
             let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
             c.extend((0..self.pins_n).map(|i| [start + i as f32 * (PIN + PIN_GAP), (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0, PIN, PIN]));
@@ -640,7 +656,7 @@ impl LeftIsland {
             c
         };
         // (the Start button takes the whole end of the island, see `render`)
-        let start = vertical || self.mon.is_home() || plan::secondary_logo(plan::shown_search(self.search));
+        let (_, start) = self.buttons(vertical);
         if start && point.0 < plan::SIDE_PAD + plan::LOGO {
             return false;
         }
@@ -674,8 +690,9 @@ impl LeftIsland {
 
     fn auto_length(&self, cx: &App) -> f32 {
         let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
-        plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
-            + pins_extra(self.pins_n)
+        let merged = super::host::leading_is_merged(self.mon, cx);
+        let base = plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), merged, temp.as_deref(), self.condition_text());
+        row_width(base, self.pins_n, merged)
     }
 
     fn report_width(&mut self, cx: &mut Context<Self>) {
@@ -974,6 +991,9 @@ impl Render for LeftIsland {
             })
             .detach();
         }
+        if plan::buttons_hidden(self.mon.is_home()) && self.pins_n == 0 {
+            return div();
+        }
         let scale_factor = window.scale_factor();
         // While the panel's glass has grown out of this island (grow_host.rs) the island's own glass is put away and the island paints no
         // fill of its own; the row itself stays exactly as it is (the logo, the weather), except that the search field is the panel's
@@ -1003,8 +1023,7 @@ impl Render for LeftIsland {
         use rf_win::dock::layout::DockEdge;
         let edge = super::host::dock_edge(cx);
         let vertical = edge.is_vertical();
-        let shown = plan::shown_search(self.search);
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let (shown, show_logo) = self.buttons(vertical);
         let button = vertical || shown == Some(Search::Button);
         let compact_thin = merged && self.shared_compact;
         let lead_pad = if merged { plan::MERGED_PAD } else { plan::SIDE_PAD };
@@ -1468,6 +1487,16 @@ mod tests {
         assert_eq!(drop_destination(4, 3, 0), Some(0));
         assert_eq!(drop_destination(4, 3, 3), None);
         assert_eq!(drop_destination(4, 3, 4), None);
+    }
+
+    #[test]
+    fn hiding_start_and_search_keeps_only_the_launchers_and_their_padding() {
+        for merged in [false, true] {
+            assert_eq!(super::row_width(0.0, 0, merged), 0.0);
+            let pad = if merged { super::plan::MERGED_PAD } else { super::plan::SIDE_PAD };
+            let width = super::row_width(0.0, 2, merged);
+            assert_eq!(width, pad + super::pins_extra(2) + super::plan::left_trailing_pad(merged));
+        }
     }
 
     #[test]

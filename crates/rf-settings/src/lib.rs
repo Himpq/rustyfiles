@@ -2644,6 +2644,7 @@ pub struct Settings {
     /// With a dock on every monitor: the Start button is on the main screen's dock only, and Start (its button, the Windows key, the
     /// corner, a search) always opens there (off; issue 907, as Windows' taskbar can be set).
     pub dock_start_main_only: bool,
+    pub dock_hide_secondary_buttons: bool,
     /// The Start logo's four outer corners clearly rounded, as the newer Windows logos have, instead of barely (off).
     pub dock_start_logo_round: bool,
     /// Published calendar addresses (iCal: Google Calendar's "secret address in iCal format", Outlook's or Apple's published link),
@@ -2734,6 +2735,11 @@ pub struct Settings {
     /// (`layout::LEFT_CENTRE_SPACE`, 48, unless chosen). Issue 971: the default room for the icons to grow looked like too big a gap
     /// with the magnification off. Issue 3158: it counts with `dock_apps_left` too, and 0 is touching.
     pub dock_left_centre_space: u8,
+    pub dock_balance: bool,
+    pub dock_gap_left: u8,
+    pub dock_gap_right: u8,
+    pub dock_shrink_left: u8,
+    pub dock_shrink_right: u8,
     /// Legacy combined switch migrated into `dock_hide_recycle_bin` and `dock_hide_downloads` on load; kept so older files still read cleanly.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dock_hide_places: bool,
@@ -2835,6 +2841,11 @@ pub struct Settings {
     pub clip_keep_pins: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
+    /// Space between tray pictures in logical pixels when compact mode is off.
+    pub dock_tray_icon_gap: u8,
+    pub dock_tray_icon_size: u8,
+    /// Maximum pinned notification icons before the overflow panel (0 means overflow only). Default 6.
+    pub dock_tray_visible_count: u8,
     /// The tray icons in two rows at their usual size (off). Issue 34: compact was too small on a wide screen.
     pub dock_tray_two_rows: bool,
     /// The tray overflow arrow (`^`) stands to the left of the pinned tray icons instead of to the right (issue 6354). Off.
@@ -2861,6 +2872,9 @@ pub struct Settings {
     pub dock_hyperisland: bool,
     /// HyperIsland also says whether Caps Lock, Num Lock or Scroll Lock is on when its key is pressed (off).
     pub dock_hyperisland_lock_keys: bool,
+    pub dock_stable_hover: bool,
+    pub dock_game_mode: bool,
+    pub dock_hyperisland_drives: bool,
     /// Do not pop up HyperIsland for song changes while a full-screen program is on that monitor, borderless included (off; issue 4747).
     pub dock_hyperisland_hide_music_fullscreen: bool,
     /// Native thumbnail actions and Windows media controls in dock previews.
@@ -3690,6 +3704,7 @@ impl Default for Settings {
             dock_autohide_delay: 9,
             dock_autohide_slide: true,
             dock_start_main_only: false,
+            dock_hide_secondary_buttons: false,
             dock_start_logo_round: false,
             dock_calendar_url: String::new(),
             dock_reveal_delay: 0,
@@ -3720,6 +3735,11 @@ impl Default for Settings {
             dock_apps_left: false,
             dock_left_centre: false,
             dock_left_centre_space: rf_win::dock::layout::LEFT_CENTRE_SPACE as u8,
+            dock_balance: false,
+            dock_gap_left: 32,
+            dock_gap_right: 32,
+            dock_shrink_left: 24,
+            dock_shrink_right: 24,
             dock_hide_places: false,
             dock_hide_recycle_bin: false,
             dock_hide_downloads: false,
@@ -3758,6 +3778,9 @@ impl Default for Settings {
             shell_clip_panel: false,
             clip_keep_pins: false,
             dock_tray_compact: false,
+            dock_tray_icon_gap: 8,
+            dock_tray_icon_size: 16,
+            dock_tray_visible_count: 6,
             dock_tray_two_rows: false,
             dock_tray_chevron_left: false,
             dock_tray_all_icons: false,
@@ -3768,6 +3791,9 @@ impl Default for Settings {
             dock_hover_previews: true,
             dock_hyperisland: false,
             dock_hyperisland_lock_keys: false,
+            dock_stable_hover: false,
+            dock_game_mode: false,
+            dock_hyperisland_drives: false,
             dock_hyperisland_hide_music_fullscreen: false,
             dock_preview_controls: false,
             dock_preview_middle_close: false,
@@ -3905,6 +3931,17 @@ pub static TEXT_PERCENT: std::sync::atomic::AtomicU16 = std::sync::atomic::Atomi
 pub static MAIN_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub static ANIM: AtomicU8 = AtomicU8::new(0);
+/// The Dock reduces motion and glass while a full-screen program is visible.
+static DOCK_GAME_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn dock_game_active() -> bool {
+    DOCK_GAME_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_dock_game_active(active: bool) -> bool {
+    DOCK_GAME_ACTIVE.swap(active, Ordering::Relaxed) != active
+}
+
 pub static FOLDER_ANIM: AtomicU8 = AtomicU8::new(0);
 /// [`Settings::folder_animation_speed`], read by [`folder_animation_speed`].
 pub static FOLDER_ANIM_SPEED: AtomicU8 = AtomicU8::new(100);
@@ -3937,6 +3974,7 @@ pub static SCROLLBAR_ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::
 /// Whether UI animations play (Settings → Appearance → Animations; "System" follows Windows'
 /// Animation effects, read each time: it's one cheap call and may change while we run).
 pub fn animations() -> bool {
+    if dock_game_active() { return false; }
     match ANIM.load(Ordering::Relaxed) {
         x if x == AnimPref::On as u8 => true,
         x if x == AnimPref::Off as u8 => false,
@@ -4200,26 +4238,17 @@ pub enum FileRead {
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 232.;
 pub const DEFAULT_EXPLORER_SIDEBAR_WIDTH: f32 = 366.;
 
-/// `Settings::default()` as a table, made once: the defaults do not change while the program runs, and serialising all 654 fields
-/// again on every load (and on the save that has no baseline yet) was work done before the first window for a table that is always
-/// the same. Callers clone it and extend the clone with the file's values. `None` only where serialising the defaults fails, which
-/// is the same answer every time, so the failure is remembered too.
-fn default_table() -> &'static Option<toml::Table> {
-    static DEFAULTS: OnceLock<Option<toml::Table>> = OnceLock::new();
-    DEFAULTS.get_or_init(|| toml::Table::try_from(Settings::default()).ok())
-}
-
-/// A copy of [`default_table`] to extend or hand over, empty where serialising the defaults fails (what the callers did before).
-fn default_table_clone() -> toml::Table {
-    default_table().clone().unwrap_or_default()
-}
-
 impl Settings {
+    pub fn dock_balance_gaps(&self) -> Option<[u8; 4]> {
+        (self.dock_balance && !self.dock_position.is_vertical() && !self.dock_apps_left
+            && !self.dock_unified && (!self.dock_merge_left || self.dock_backdrop_always)).then_some([self.dock_gap_left, self.dock_gap_right, self.dock_shrink_left, self.dock_shrink_right])
+    }
+
     /// What a hovered Dock icon does: `dock_magnify`, but in Performance mode a plate where it would grow. That mode turns the Dock's
     /// animations off, so the icons would jump between sizes, and its Settings text promises a Dock that does not move.
     pub fn dock_hover(&self) -> DockMagnify {
         match self.dock_magnify {
-            DockMagnify::Subtle | DockMagnify::Full if self.dock_performance => DockMagnify::Highlight,
+            DockMagnify::Subtle | DockMagnify::Full if self.dock_performance || dock_game_active() => DockMagnify::Highlight,
             chosen => chosen,
         }
     }
@@ -4307,14 +4336,13 @@ impl Settings {
 
     /// The settings file read and brought up to date, without the process-wide side effects (rf-app's `SettingsExt::load` adds them).
     pub fn load_raw() -> Self {
-        let (mut s, from_file) = match Self::read_file(true) {
-            FileRead::Read(s) => (*s, true),
-            FileRead::Missing | FileRead::Bad => (Settings::default(), false),
+        let mut s = match Self::read_file(true) {
+            FileRead::Read(s) => *s,
+            FileRead::Missing | FileRead::Bad => Settings::default(),
         };
         // what the file held, as a save would write it: the base of every later save's "what did THIS process change" (merge.rs).
-        // Taken before the migration, so a migrated value counts as this process's change and is written. With no file read the
-        // settings are the defaults, so their table is the one made once (`default_table`), byte for byte what serialising them gave.
-        *BASELINE.lock() = if from_file { toml::Table::try_from(&s).ok() } else { default_table().clone() };
+        // Taken before the migration, so a migrated value counts as this process's change and is written.
+        *BASELINE.lock() = toml::Table::try_from(&s).ok();
         s.migrate();
         s
     }
@@ -4347,19 +4375,13 @@ impl Settings {
     }
 
     pub fn load_followed_with(want_file: bool) -> Option<(Self, toml::Table)> {
-        let (mut s, from_file) = match Self::read_file(false) {
-            FileRead::Read(s) => (*s, true),
-            FileRead::Missing => (Settings::default(), false),
+        let mut s = match Self::read_file(false) {
+            FileRead::Read(s) => *s,
+            FileRead::Missing => Settings::default(),
             FileRead::Bad => return None,
         };
-        // (a caller that drops the table, `load_readonly`, does not pay for building it; with no file the table is the defaults')
-        let file = if !want_file {
-            toml::Table::new()
-        } else if from_file {
-            toml::Table::try_from(&s).unwrap_or_default()
-        } else {
-            default_table_clone()
-        };
+        // (a caller that drops the table, `load_readonly`, does not pay for building it)
+        let file = if want_file { toml::Table::try_from(&s).unwrap_or_default() } else { toml::Table::new() };
         s.migrate();
         Some((s, file))
     }
@@ -4503,14 +4525,14 @@ impl Settings {
             Vec::new()
         };
         // Almost every file reads in one go. Only a bad value needs a second copy of the defaults and the file.
-        let mut whole = default_table_clone();
+        let mut whole = toml::Table::try_from(Settings::default()).unwrap_or_default();
         whole.extend(table);
         if let Ok(mut s) = Settings::deserialize(toml::Value::Table(whole)) {
             s.parts_unnamed_in_old_file = unnamed;
             return Ok(s);
         }
         let table = read()?;
-        let mut base = default_table_clone();
+        let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
         // Only a value that already failed is taken apart: a table that cannot be read as a whole is tried field by field against
         // the defaults already in `base`, so one bad nested value does not take its valid neighbours down with it. Anything that
         // is not a table (an array included) stays whole: it is kept as written or falls back as written, never padded or cut.
@@ -4702,7 +4724,7 @@ impl Settings {
         };
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::merge::save_in_order(&NEWEST, order, &BASELINE, &p, mine, || default_table_clone());
+        crate::merge::save_in_order(&NEWEST, order, &BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
 }
 
@@ -4955,6 +4977,17 @@ mod preview_prefetch_tests {
     use super::Settings;
 
     #[test]
+    fn tray_visible_count_defaults_to_six_and_round_trips() {
+        let mut settings: Settings = toml::from_str("").unwrap();
+        assert_eq!(settings.dock_tray_visible_count, 6);
+        for n in [0, 6, 12, 24] {
+            settings.dock_tray_visible_count = n;
+            let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(loaded.dock_tray_visible_count, n);
+        }
+    }
+
+    #[test]
     fn jpeg_prefetch_is_opt_in_and_its_setting_round_trips() {
         assert!(!Settings::default().preview_prefetch_jpeg);
         let existing: Settings = toml::from_str("preview_open = true").unwrap();
@@ -5121,22 +5154,5 @@ mod menu_classic_style_tests {
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(text.contains("classic_style = true"), "{text}");
         assert!(Settings::parse_lenient(&text).unwrap().menu.classic_style);
-    }
-}
-
-#[cfg(test)]
-mod default_table_tests {
-    use super::{Settings, default_table, default_table_clone};
-
-    /// The table made once is the one serialising the defaults gives, in the same order, and extending a copy of it (what
-    /// `parse_lenient` does with the file's values) leaves the remembered one as it was for the next load.
-    #[test]
-    fn the_remembered_default_table_is_the_serialised_defaults() {
-        let fresh = toml::Table::try_from(Settings::default()).unwrap();
-        assert_eq!(default_table().as_ref(), Some(&fresh));
-        assert_eq!(toml::to_string(default_table().as_ref().unwrap()).unwrap(), toml::to_string(&fresh).unwrap(), "byte for byte");
-        let mut whole = default_table_clone();
-        whole.insert("theme".into(), toml::Value::String("dark".into()));
-        assert_eq!(default_table_clone(), fresh, "the copy took the change, the remembered table did not");
     }
 }

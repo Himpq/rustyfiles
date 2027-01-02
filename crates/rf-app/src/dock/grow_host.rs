@@ -158,6 +158,7 @@ struct Grow {
     id: PanelId,
     /// The monitor whose dock the panel grows out of.
     mon: host::MonId,
+    join_bar: bool,
     cfg: Cfg,
     spec: Spec,
     /// The life of the growth: its phase and its clock (pure, `rf_win::dock::grow::Run`; every decision of when is made there).
@@ -320,6 +321,7 @@ fn plain_window_later(hwnd: isize, cx: &mut App) {
     cx.spawn(async move |cx| {
         let reopened = cx.update(|cx| grow_ref(cx).is_some_and(|g| g.hwnd == hwnd) || left_ref(cx).is_some_and(|g| g.hwnd == hwnd));
         if !reopened {
+            rf_win::glass::set_effects(hwnd, Default::default());
             grow::clear_region(hwnd);
             grow::set_frameless(hwnd, false);
         }
@@ -361,6 +363,7 @@ struct Push {
     dark: bool,
     parts: Vec<hit::Part>,
     shape: FRect,
+    clip: Option<FRect>,
     radius: f32,
     /// The glass got bigger than the last one sent: the region goes first, so the system never clips a glass that has just grown; for
     /// a smaller one the glass goes first and the region follows.
@@ -370,6 +373,11 @@ struct Push {
 impl Push {
     fn run(self) {
         let glass = || {
+            rf_win::glass::set_effects(self.hwnd, rf_win::glass::GlassEffects {
+                clip_rect: self.clip,
+                rim_edges: if self.clip.is_some() { [1.0, 1.0, 1.0, 0.0] } else { [1.0; 4] },
+                ..Default::default()
+            });
             rf_win::glass::set_options(
                 self.hwnd,
                 GlassOptions { dark: self.dark, radius_px: Some(self.radius), cut_corners: true, shape: Some(self.shape), shadow: None, notch_ear: None },
@@ -433,7 +441,9 @@ impl Grow {
         let growing = self.sent.is_none_or(|(old, _)| area(&shape) >= area(&old));
         self.sent = Some((shape, f.radius));
         let parts = hit::parts(shape, f.radius, &[], self.window.width(), self.window.height());
-        Some(Push { hwnd: self.hwnd, dark: self.dark, parts, shape, radius: f.radius, growing })
+        // The bar already draws the clock row. Keep the hit region intact and stop the second glass at the divider.
+        let clip = self.join_bar.then(|| [0.0, 0.0, self.window.width() as f32, (self.spec.island.top - self.window.top).max(0) as f32]);
+        Some(Push { hwnd: self.hwnd, dark: self.dark, parts, shape, clip, radius: f.radius, growing })
     }
 }
 
@@ -625,7 +635,9 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         // (a growth of another panel that was left behind gives the island its glass back first)
         release(cx);
     }
+    let join_bar = !mon.is_home() && p.id == super::panel::NOTIFICATIONS && super::band_backdrop::merged_glass_on(mon, cx);
     cx.default_global::<GrowGlobal>().0 = Some(Grow {
+        join_bar,
         id: p.id,
         mon,
         cfg: p.cfg,
@@ -1021,6 +1033,7 @@ pub struct ViewFrame {
     pub wash_radius: f32,
     /// How opaque that fill is: it comes in with the growth (the island's own glass has none), see `Run::wash_alpha`.
     pub wash_alpha: f32,
+    pub join_bar: bool,
     /// The fill is the PLAIN one (the glass is not there). Decided from the engine's own report at this frame (`Run::wash`), not from
     /// the view's belief, which is up to 50 ms late: see there for the dark first frame that came of it.
     pub plain: bool,
@@ -1110,6 +1123,7 @@ pub fn view_frame(id: PanelId, window: &mut Window, cx: &mut App) -> Option<View
         wash: logical(f.rect),
         wash_radius: f.radius / scale,
         wash_alpha: wash.alpha,
+        join_bar: g.join_bar && !wash.plain,
         plain: wash.plain,
         extra_bottom: g.extra as f32 / scale,
         area: logical(area),
@@ -1238,6 +1252,7 @@ mod tests {
         Grow {
             id: PanelId::START,
             mon: crate::dock::host::MonId::HOME,
+            join_bar: false,
             cfg: Cfg { kind: Kind::Left, stays: Stays::RowAndField },
             spec,
             run,
@@ -1321,6 +1336,15 @@ mod tests {
 
     /// Every frame sends the glass and the region once, never the same twice, the region first for a bigger glass and last for a smaller
     /// one, and the region is the glass (a click outside the glass is the window below's).
+    #[test]
+    fn the_bar_draws_the_clock_row_once() {
+        let mut g = a_growth();
+        g.join_bar = true;
+        let frame = g.plan_send(&g.frame(220)).unwrap();
+        assert_eq!(frame.clip, Some([0.0, 0.0, g.window.width() as f32, 728.0]));
+        assert_eq!(frame.shape[3], 776.0);
+    }
+
     #[test]
     fn a_frame_is_sent_once_and_the_region_follows_the_glass() {
         let mut g = a_growth();

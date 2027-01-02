@@ -475,7 +475,10 @@ impl KeyLayer {
                             taken = true;
                         } else {
                             self.shared.note_mask_failed();
-                            self.shared.post(Posted::StartTap);
+                            // Explorer receives the physical release. Only open our own menu when we run the shell.
+                            if shell_combos {
+                                self.shared.post(Posted::StartTap);
+                            }
                         }
                     }
                     WinOutcome::Combo(c) if left(c) => {}
@@ -1628,6 +1631,19 @@ mod tests {
         assert!(!r.win_up(VK_LWIN), "when send_tap_mask fails the physical release is NOT swallowed");
         assert!(!r.shared.believed().win);
         assert_eq!(r.shared.mask_failures(), 1);
+        assert!(r.posted().is_empty());
+        r.mask.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        r.win_down(VK_LWIN);
+        assert!(r.win_up(VK_LWIN));
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+    }
+
+    #[test]
+    fn a_refused_mask_still_opens_start_when_we_run_the_shell() {
+        let mut r = combo_rig(false);
+        r.mask.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.win_down(VK_RWIN);
+        assert!(!r.win_up(VK_RWIN));
         assert_eq!(r.posted(), vec![Posted::StartTap]);
     }
 

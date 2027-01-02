@@ -2437,8 +2437,7 @@ pub fn main() {
                 fast_start::remember(cx);
             }
             None => {
-                // counted once the window is open (below), not before it: the flag keeps its opening from counting it too
-                installer::start_will_be_counted();
+                installer::count_start(cx);
                 donate::refresh();
                 start_mark("opening the window");
                 let start = if win_e {
@@ -2452,20 +2451,15 @@ pub fn main() {
                 // on the screen while the app went on, the sidebar and the list never drawn, until something else made the window paint)
                 let first = if open_look_settings { Some(Location::Settings) } else { start };
                 cx.spawn(async move |cx| {
-                    if first.is_none() && !no_session {
-                        workspace::know_startup_folder(cx).await;
-                    }
                     let _ = cx.update(|cx| {
                         if no_session {
-                            restart_windows::forget_session();
                             // A window saved before an update can contain the same crashing tab (issue 8143).
                             let _ = open_main_window_handle(workspace::WindowStart::WithoutSession, None, None, cx);
-                        } else if restart_windows::reopen_all(cx) == 0 || first.is_some() {
+                        } else if restart_windows::reopen(cx) == 0 || first.is_some() {
                             // After a restart, open an explicitly requested folder alongside the restored windows (issue 5132).
                             open_main_window(first, None, None, cx);
                         }
                         start_mark("window opened");
-                        installer::count_start(cx);
                         // a new install: one question in this window, nothing taken over without it
                         installer::ask_first_start(cx);
                 fast_start::remember(cx);

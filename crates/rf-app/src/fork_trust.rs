@@ -151,25 +151,24 @@ mod tests {
     #[ignore = "requires official gh, network, and an explicitly supplied isolated candidate directory"]
     fn genuine_candidate_and_tampered_fixture() {
         let dir = PathBuf::from(std::env::var_os("RF_TEST_FORK_FIXTURE").expect("isolated candidate fixture directory"));
-        let path = dir.join("rustyfiles-1.3.6-beta.4-full.nupkg");
+        let feed: velopack::VelopackAssetFeed = serde_json::from_slice(&std::fs::read(dir.join("releases.win.json")).expect("verified feed fixture")).expect("valid feed json");
+        assert_eq!(feed.Assets.len(), 1, "fixture must be one full package");
+        let asset = feed.Assets.into_iter().next().unwrap();
+        let current = std::env::var("RF_TEST_CURRENT_VERSION").unwrap_or_else(|_| "1.3.5".into());
+        assert!(valid_full(&asset, &current, true), "fixture metadata must be valid and newer");
+        let path = dir.join(&asset.FileName);
         let bad = dir.join("negative-tampered.nupkg");
         assert!(trusted_gh().is_ok(), "trusted official CLI required");
-        let asset = VelopackAsset {
-            PackageId: "rustyfiles".into(), Version: "1.3.6-beta.4".into(), Type: "Full".into(),
-            FileName: "rustyfiles-1.3.6-beta.4-full.nupkg".into(),
-            SHA256: "356105522f4653aabd11f2ba82beef60cc41cc3dcb2cb51b8556e2b9536f430c".into(),
-            Size: 51_114_172, ..Default::default()
-        };
-        verify_full(&path, &asset, "1.3.5", true).expect("actual pinned candidate must verify");
-        assert!(reuse_cached_release(&path, &asset, "1.3.5").expect("matching verified cache"));
-        assert!(!reuse_cached_release(&bad, &asset, "1.3.5").expect("tampered bytes differ"));
-        assert!(verify_full(&bad, &asset, "1.3.5", true).is_err());
+        verify_full(&path, &asset, &current, true).expect("actual pinned candidate must verify");
+        assert!(reuse_cached_release(&path, &asset, &current).expect("matching verified cache"));
+        assert!(!reuse_cached_release(&bad, &asset, &current).expect("tampered bytes differ"));
+        assert!(verify_full(&bad, &asset, &current, true).is_err());
         // The pending package does not carry a feed digest; the attestation still rejects changed bytes.
-        assert!(verify_full(&bad, &asset, "1.3.5", false).is_err());
+        assert!(verify_full(&bad, &asset, &current, false).is_err());
         let mut wrong_version = asset.clone();
-        wrong_version.Version = "1.3.7".into();
-        wrong_version.FileName = "rustyfiles-1.3.7-full.nupkg".into();
-        assert!(verify_full(&path, &wrong_version, "1.3.5", true).is_err());
+        wrong_version.Version = "999999.0.0".into();
+        wrong_version.FileName = "rustyfiles-999999.0.0-full.nupkg".into();
+        assert!(verify_full(&path, &wrong_version, &current, true).is_err());
     }
 
     #[test]

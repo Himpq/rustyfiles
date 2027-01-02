@@ -360,6 +360,11 @@ pub struct LensSpec {
     pub radius: f32,
 }
 
+/// Keep the last frame on these dock surfaces while a full-screen app is in front.
+pub fn pause_dock(hwnds: Vec<isize>) {
+    send_if_running(Cmd::PauseDock(hwnds));
+}
+
 pub(crate) enum Cmd {
     Attach { hwnd: isize, opts: GlassOptions },
     SetOptions { hwnd: isize, opts: GlassOptions },
@@ -378,6 +383,7 @@ pub(crate) enum Cmd {
     Warm,
     /// A window's glass may (or may not) freeze while the window is not in front, see [`set_freezable`].
     Freezable { hwnd: isize, on: bool },
+    PauseDock(Vec<isize>),
     /// Something that decides what a window is owed changed (the setting [`set_freeze_when_behind`], the foreground window, the pointer
     /// coming over a window, [`pointer_over`]): every window looks again at what it is owed.
     CareChanged,
@@ -406,6 +412,7 @@ impl Cmd {
             Cmd::TakeOver { .. } => "take_over",
             Cmd::Warm => "warm",
             Cmd::Freezable { .. } => "freezable",
+            Cmd::PauseDock(_) => "pause_dock",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
             Cmd::RevealStart => "reveal_start",

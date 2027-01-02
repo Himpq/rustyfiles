@@ -77,6 +77,7 @@ pub enum Source {
 struct PressState {
     press: Press,
     source: Source,
+    pressed_cell: Option<Rect>,
     /// The icon pressed (`None`: the chevron).
     key: Option<IconKey>,
     /// Its identity at the press: the click is refused if the key belongs to another icon by the time the button is up.
@@ -122,9 +123,11 @@ pub struct TrayState {
     unreadable: bool,
     arr: Arrangement,
     lay: Layout,
-    /// How wide the strip block may be, logical px (a quarter of the monitor's work area, at most 240; [`ts::UNCAPPED`] while every
-    /// icon is shown).
+    /// How wide the strip block may be, in dock units (bounded by the monitor's long axis and other controls; [`ts::UNCAPPED`] while
+    /// every icon is shown).
     limit: f32,
+    /// Maximum visible program icons when the all-icons override is off.
+    visible_count: u8,
     /// "Show all tray icons" as the settings have it: the strip has no cap and nothing waits in the hidden-icons panel.
     all_icons: bool,
     /// How much of the monitor the hidden-icons panel may take (monitor-scale logical px): more icons than rows make it wider, never
@@ -142,6 +145,8 @@ pub struct TrayState {
     kb: Option<Keyboard>,
     poll: Option<Task<()>>,
     kb_watch: Option<Task<()>>,
+    /// Re-read the host after the pointer leaves a deferred layout.
+    stable_watch: Option<Task<()>>,
     _sub: Option<tray_source::Subscription>,
 }
 
@@ -166,7 +171,7 @@ impl TrayState {
 
     fn rearrange(&mut self) {
         self.arr = self.order.arrange(&self.ids);
-        self.lay = ts::layout(&self.arr.all, &self.arr.hidden, self.limit);
+        self.lay = ts::layout_counted(&self.arr.all, &self.arr.hidden, self.limit, usize::from(self.visible_count.min(ts::MAX_VISIBLE_ICONS)));
     }
 
     /// The strip's room now: the cap of the work area, or none while every icon is shown.
@@ -174,8 +179,12 @@ impl TrayState {
         if self.all_icons {
             ts::UNCAPPED
         } else {
-            ts::strip_limit(work_width.unwrap_or(1920.0))
+            ts::configured_strip_limit(work_width.unwrap_or(1920.0))
         }
+    }
+
+    fn capacity(&self) -> usize {
+        if self.all_icons { usize::MAX } else { ts::capacity(self.limit).min(usize::from(self.visible_count.min(ts::MAX_VISIBLE_ICONS))) }
     }
 
     /// The key of the icon at stop `stop` of the keyboard walk (`None`: the chevron).
@@ -280,10 +289,13 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
         return;
     }
     // (the compact tray, before the first layout)
-    ts::set_compact(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_compact));
+    if let Some(s) = cx.try_global::<crate::settings::Settings>() {
+        ts::set_spacing(s.dock_tray_compact, s.dock_tray_icon_gap, s.dock_tray_icon_size);
+    }
     ts::set_two_rows(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_two_rows));
     ts::set_chevron_left(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_chevron_left));
     let all_icons = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_all_icons);
+    let visible_count = cx.try_global::<crate::settings::Settings>().map_or(6, |s| s.dock_tray_visible_count.min(ts::MAX_VISIBLE_ICONS));
     let path = crate::settings::app_dir().map(|d| d.join(tray_order::FILE));
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
     let tx = Mutex::new(tx);
@@ -302,7 +314,8 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
         unreadable: false,
         arr: Arrangement::default(),
         lay: Layout::default(),
-        limit: if all_icons { ts::UNCAPPED } else { ts::strip_limit(1920.0) },
+        limit: if all_icons { ts::UNCAPPED } else { ts::configured_strip_limit(1920.0) },
+        visible_count,
         all_icons,
         ovf: ts::OvfLimits::for_work(1920.0, 1040.0),
         images: HashMap::new(),
@@ -313,6 +326,7 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
         kb: None,
         poll: None,
         kb_watch: None,
+        stable_watch: None,
         _sub: sub,
     });
     // the island draws again whenever the state changes
@@ -354,13 +368,22 @@ pub fn shutdown(cx: &mut App) {
 
 /// The "compact tray" switch as the settings have it now (they were read again). When it changed, the strip is laid out again: its
 /// cells are narrower or wider, more or fewer icons fit, and the island gets its new width.
-pub fn apply_compact(on: bool, two_rows: bool, chevron_left: bool, cx: &mut App) {
+pub fn apply_spacing(compact: bool, gap: u8, size: u8, two_rows: bool, chevron_left: bool, visible_count: u8, cx: &mut App) {
     // (all are set: `|` and not `||`)
-    let changed = ts::set_compact(on) | ts::set_two_rows(two_rows) | ts::set_chevron_left(chevron_left);
-    if !changed || !cx.has_global::<TrayState>() {
-        return;
-    }
-    cx.global_mut::<TrayState>().rearrange();
+    let changed = ts::set_spacing(compact, gap, size) | ts::set_two_rows(two_rows) | ts::set_chevron_left(chevron_left);
+    let Some(st) = cx.try_global::<TrayState>() else { return };
+    let count = visible_count.min(ts::MAX_VISIBLE_ICONS);
+    if !changed && st.visible_count == count { return; }
+    let work_width = tray_work_axis(cx);
+    end_press(cx);
+    cx.update_global::<TrayState, _>(|st, _| {
+        st.visible_count = count;
+        st.limit = st.limit_for(work_width);
+        st.hover = None;
+        st.rearrange();
+        st.follow_ring();
+    });
+    super::tray_tip::update(None, cx);
     after_change(cx);
 }
 
@@ -373,8 +396,7 @@ pub fn apply_all_icons(on: bool, cx: &mut App) {
     }
     // (the strip's room is a quarter of the screen in side-island dock units, as `refresh` works it out: the switch off must put the
     // icons back where the SCREEN holds them, not at the 1920 px default)
-    let size = host::side_size_on(host::MonId::HOME, cx);
-    let work_width = host::home_work(cx).map(|(scale, work)| work.width() as f32 / (scale * size).max(0.01));
+    let work_width = tray_work_axis(cx);
     let changed = cx.update_global::<TrayState, _>(|st, _| {
         if st.all_icons == on {
             false
@@ -390,6 +412,18 @@ pub fn apply_all_icons(on: bool, cx: &mut App) {
     }
 }
 
+/// The available long axis in dock units. Extra-wide user left/status controls consume part of the normal reserve;
+/// subtract the excess rather than widening into them. Vertical docks use the height, never the monitor width.
+fn tray_work_axis(cx: &App) -> Option<f32> {
+    let size = host::side_size_on(host::MonId::HOME, cx);
+    let (scale, work) = host::home_work(cx)?;
+    let axis = if host::vertical(cx) { work.height() } else { work.width() } as f32 / (scale * size).max(0.01);
+    let extra = cx.try_global::<TrayState>().map_or(0.0, |s| s.lay.extra_width());
+    let left = host::left_width_on(host::MonId::HOME, cx).unwrap_or(388.0);
+    let right = host::right_width_on(host::MonId::HOME, cx).unwrap_or(280.0 + extra) - extra;
+    Some((axis - (left - 388.0).max(0.0) - (right - 280.0).max(0.0)).max(ts::CHEVRON_W))
+}
+
 /// The monitor, its scale or its work area changed: the strip's room is worked out again.
 pub fn layout_changed(cx: &mut App) {
     refresh(cx);
@@ -399,7 +433,7 @@ fn refresh(cx: &mut App) {
     if !cx.has_global::<TrayState>() {
         return;
     }
-    let snap = tray_source::snapshot();
+    let mut snap = tray_source::snapshot();
     let st = cx.global::<TrayState>();
     match refresh_plan(snap.is_some(), st.snap.is_some(), st.order_load) {
         // no host and none before: nothing to draw, so nothing to recompute and nobody to wake (a monitor change lands here often)
@@ -409,9 +443,27 @@ fn refresh(cx: &mut App) {
         RefreshPlan::WaitForOrder => return,
         RefreshPlan::Apply => {}
     }
+    // Keep the same cells under the pointer until it leaves. The host checks the identity again on a click.
+    let changed = tray_positions_changed(st.snap.as_ref(), snap.as_ref());
+    if changed && snap.is_some() && st.snap.is_some() && stable_pointer_over(st, cx) {
+        if let (Some(before), Some(now)) = (st.snap.as_ref(), snap.as_ref()) {
+            let mut held = before.clone();
+            held.generation = now.generation;
+            for icon in &mut held.icons {
+                if let Some(new) = now.icons.iter().find(|new| new.key == icon.key && new.id == icon.id) {
+                    *icon = new.clone();
+                }
+            }
+            let unchanged = &held == before;
+            watch_stable_layout(cx);
+            if unchanged {
+                return;
+            }
+            snap = Some(held);
+        }
+    }
     // (the strip's room is a quarter of the screen in side-island dock units: the cells are dock units wide)
-    let size = host::side_size_on(host::MonId::HOME, cx);
-    let work_width = host::home_work(cx).map(|(scale, work)| work.width() as f32 / (scale * size).max(0.01));
+    let work_width = tray_work_axis(cx);
     // (the hidden-icons panel is drawn at the monitor's scale, not the dock's size: its limits are the work area in those px)
     let panel_limits = host::home_work(cx).map(|(scale, work)| ts::OvfLimits::for_work(work.width() as f32 / scale.max(0.01), work.height() as f32 / scale.max(0.01)));
     let retired = cx.update_global::<TrayState, _>(|st, _| {
@@ -422,6 +474,51 @@ fn refresh(cx: &mut App) {
     });
     retire(retired, cx);
     after_change(cx);
+}
+
+fn tray_positions_changed(before: Option<&TraySnapshot>, now: Option<&TraySnapshot>) -> bool {
+    match (before, now) {
+        (Some(a), Some(b)) => a.icons.len() != b.icons.len()
+            || a.icons.iter().zip(&b.icons).any(|(a, b)| a.key != b.key || a.id != b.id),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn stable_pointer_over(st: &TrayState, cx: &App) -> bool {
+    if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_stable_hover) {
+        return false;
+    }
+    let over_island = st.right.upgrade().is_some_and(|right| {
+        let glass = right.read(cx).island_glass();
+        rf_win::dock::hit::pointer_over_window(glass.borrow().hwnd()) == Some(true)
+    });
+    let over_panel = overflow_rect(cx).zip(geo::cursor()).is_some_and(|(r, p)| r.contains(p.0, p.1));
+    over_island || over_panel
+}
+
+fn watch_stable_layout(cx: &mut App) {
+    if cx.try_global::<TrayState>().is_none_or(|st| st.stable_watch.is_some()) {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(KEY_WATCH_EVERY).await;
+            let keep = cx.update(|cx| {
+                let Some(st) = cx.try_global::<TrayState>() else { return false };
+                if stable_pointer_over(st, cx) {
+                    return true;
+                }
+                cx.global_mut::<TrayState>().stable_watch = None;
+                refresh(cx);
+                false
+            });
+            if !keep {
+                break;
+            }
+        }
+    });
+    cx.global_mut::<TrayState>().stable_watch = Some(task);
 }
 
 /// The state changed: the island gets its new width, the host its new rectangles, the open panel its new size.
@@ -635,12 +732,12 @@ fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
 
 /// An icon's picture at `size` logical px: its bitmap, or its first letter on a plain square until (or if) it has one.
 /// `shadow` is how opaque the shadow under the picture is (`icon_shadow::opacity`), `None` for none.
-fn picture_of(st: &TrayState, i: usize, size: f32, scale: f32, pal: Palette, shadow: Option<f32>) -> AnyElement {
+fn picture_of(st: &TrayState, i: usize, size: f32, scale: Option<f32>, pal: Palette, shadow: Option<f32>) -> AnyElement {
     let Some(icon) = st.icons().get(i) else { return div().size(px(size)).into_any_element() };
     if let Some((_, img, under)) = st.images.get(&icon.key) {
         // (at its own pixels when they are close to the place: sharp, not scaled to a blur; `ts::picture_size`)
         let own = img.size(0).width.0.max(0) as u32;
-        let side = px(ts::picture_size(size, own, scale));
+        let side = px(scale.map_or(size, |s| ts::picture_size(size, own, s)));
         let picture = gpui::img(img.clone()).size(side);
         return match under.clone().zip(shadow) {
             Some((s, o)) => div().relative().size(side).child(super::icon_shadow::layer(s, o)).child(picture).into_any_element(),
@@ -735,7 +832,7 @@ pub fn strip_element(pal: Palette, turn: f32, cx: &App) -> Option<AnyElement> {
             .when(hot, |d| d.bg(hover_bg))
             .when(pressed == Some(Source::Strip(j)), |d| d.bg(press_bg))
             .when(dragging == Some(key), |d| d.opacity(0.35))
-            .child(picture_of(st, i, ts::ICON * k, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, shadow));
+            .child(picture_of(st, i, ts::icon_size() * k, None, pal, shadow));
         let [hx, hy, hw, hh] = ts::hit_cell_box_with_chevron(j, st.lay.chevron);
         let tip = rules::clean(&st.icons()[i].tip);
         let hit = div().id(("tray-hit", j));
@@ -883,7 +980,7 @@ pub fn overflow_tip(k: usize, cx: &App) -> String {
 
 pub fn overflow_picture(k: usize, size: f32, pal: Palette, cx: &App) -> AnyElement {
     match cx.try_global::<TrayState>().and_then(|st| st.lay.overflow.get(k).map(|&i| (st, i))) {
-        Some((st, i)) => picture_of(st, i, size, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, super::icon_shadow::opacity(pal, cx)),
+        Some((st, i)) => picture_of(st, i, size, host::monitor_work(cx).map(|(s, _)| s), pal, super::icon_shadow::opacity(pal, cx)),
         None => div().size(px(size)).into_any_element(),
     }
 }
@@ -1006,8 +1103,13 @@ pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
             None => return,
         },
     };
+    let pressed_cell = if matches!(src, Source::Strip(_)) && host::is_peeking(cx) {
+        source_hit_rect(src, cx).filter(|r| r.contains(at.0, at.1))
+    } else {
+        None
+    };
     super::tray_tip::press(cx);
-    cx.global_mut::<TrayState>().press = Some(PressState { press: Press { button, count, at, dragging: false }, source: src, key, id });
+    cx.global_mut::<TrayState>().press = Some(PressState { press: Press { button, count, at, dragging: false }, source: src, pressed_cell, key, id });
     let task = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(POLL_EVERY).await;
@@ -1090,7 +1192,7 @@ fn poll_once(cx: &mut App) -> bool {
 fn carried(key: IconKey, at: (i32, i32), cx: &App) -> Option<rf_win::dock::ghost::Ghost> {
     let st = cx.try_global::<TrayState>()?;
     let scale = host::monitor_work(cx).map_or(1.0, |(s, _)| s);
-    let wanted = if st.index_of(key).is_some_and(|i| st.lay.overflow.contains(&i)) { ts::OVF_ICON } else { ts::ICON * host::side_size_on(host::MonId::HOME, cx) };
+    let wanted = if st.index_of(key).is_some_and(|i| st.lay.overflow.contains(&i)) { ts::OVF_ICON } else { ts::icon_size() * host::side_size_on(host::MonId::HOME, cx) };
     let (_, img, _) = st.images.get(&key)?;
     let own = img.size(0);
     let (w, h) = (u32::try_from(own.width.0).ok()?, u32::try_from(own.height.0).ok()?);
@@ -1106,6 +1208,10 @@ fn carried_side(wanted: f32, own_px: u32, scale: f32) -> u32 {
 }
 
 /// The press is over: nothing is held, dragged or blocking the tips.
+pub(super) fn press_in_progress(cx: &App) -> bool {
+    cx.try_global::<TrayState>().is_some_and(|s| s.press.is_some())
+}
+
 fn end_press(cx: &mut App) {
     cx.update_global::<TrayState, _>(|s, _| {
         s.press = None;
@@ -1142,12 +1248,20 @@ fn drop_target_at(cursor: (i32, i32), cx: &App) -> Option<DropTarget> {
 fn drop_icon(key: IconKey, target: DropTarget, cx: &mut App) {
     let Some(st) = cx.try_global::<TrayState>() else { return };
     let Some(icon) = st.index_of(key) else { return };
-    let Some((dest, at)) = ts::drop_move_in(&st.lay.visible, &st.lay.overflow, icon, target, ts::capacity(st.limit)) else { return };
+    let Some((dest, at)) = ts::drop_move_in(&st.lay.visible, &st.lay.overflow, icon, target, st.capacity()) else { return };
     let changed = cx.update_global::<TrayState, _>(|s, _| s.move_icon(icon, dest, at));
     if changed {
         save_order(cx);
         after_change(cx);
     }
+}
+
+fn released_inside(pressed: Option<Rect>, current: impl FnOnce() -> Option<Rect>, cursor: (i32, i32)) -> bool {
+    let cell = match pressed {
+        Some(r) => Some(r),
+        None => current(),
+    };
+    cell.is_some_and(|r| r.contains(cursor.0, cursor.1))
 }
 
 /// A press that did not become a drag is a click, if the pointer is still on the cell it went down on.
@@ -1157,8 +1271,13 @@ fn finish_click(ps: &PressState, cursor: (i32, i32), cx: &mut App) {
     if cx.try_global::<TrayState>().and_then(|s| s.icons().get(icon)).map(|i| &i.id) != ps.id.as_ref() {
         return;
     }
-    if !source_hit_rect(ps.source, cx).is_some_and(|r| r.contains(cursor.0, cursor.1)) {
+    // A full-screen peek can slide between mouse down and mouse up. Keep the target the user pressed.
+    if !released_inside(ps.pressed_cell, || source_hit_rect(ps.source, cx), cursor) {
+        log::debug!("tray: released outside the pressed cell, peek={}", ps.pressed_cell.is_some());
         return;
+    }
+    if ps.pressed_cell.is_some() {
+        log::info!("tray: sending click during a full-screen peek");
     }
     let kind = ts::pointer_click(ps.press.button, ps.press.count);
     deliver(icon, kind, cursor, cx);
@@ -1376,6 +1495,33 @@ mod tests {
     }
 
     #[test]
+    fn tray_positions_change_only_when_icon_identities_move() {
+        use super::tray_positions_changed;
+        let a = tray_source::test_snapshot(0);
+        let mut b = a.clone();
+        assert!(!tray_positions_changed(Some(&a), Some(&b)));
+        if let Some(icon) = b.icons.first_mut() {
+            icon.tip.push_str(" updated");
+        }
+        assert!(!tray_positions_changed(Some(&a), Some(&b)));
+        b.icons.pop();
+        if b.icons.len() != a.icons.len() {
+            assert!(tray_positions_changed(Some(&a), Some(&b)));
+        }
+        assert!(tray_positions_changed(Some(&a), None));
+    }
+
+    #[test]
+    fn a_click_stays_on_the_pressed_cell_while_the_dock_slides_over_a_game() {
+        let pressed = Some(super::Rect::new(10, 10, 34, 34));
+        let moved = || Some(super::Rect::new(10, 40, 34, 64));
+        assert!(super::released_inside(pressed, moved, (20, 20)));
+        assert!(!super::released_inside(pressed, moved, (20, 50)));
+        assert!(!super::released_inside(None, moved, (20, 20)));
+        assert!(super::released_inside(None, moved, (20, 50)));
+    }
+
+    #[test]
     fn the_strips_padding_is_the_islands() {
         assert_eq!(ts::SIDE_PAD, super::super::plan::SIDE_PAD);
         assert_eq!(ts::SEP_GAP, super::super::plan::RIGHT_SEP_GAP);
@@ -1404,6 +1550,7 @@ mod tests {
             arr: Arrangement::default(),
             lay: Layout::default(),
             limit,
+            visible_count: 6,
             all_icons: false,
             ovf: ts::OvfLimits::for_work(2560.0, 1392.0),
             images: HashMap::new(),
@@ -1414,11 +1561,12 @@ mod tests {
             kb: None,
             poll: None,
             kb_watch: None,
+        stable_watch: None,
             _sub: None,
         }
     }
 
-    /// A work area `work_width` px wide gives a quarter of it, at most 240. The user has put every one of the made-up icons on the strip
+    /// A work area `work_width` px wide gives a quarter of it, subject to the side-controls reserve. The user has put every one of the made-up icons on the strip
     /// (a new icon starts in the hidden-icons panel; the tests of the strip's layout begin from a strip that is full).
     fn loaded(work_width: f32) -> TrayState {
         let mut st = state(0.0);
@@ -1509,6 +1657,35 @@ mod tests {
     }
 
     #[test]
+    fn changing_visible_count_keeps_the_order_and_returns_icons_from_overflow() {
+        let mut st = loaded(1920.0);
+        let mut snap = tray_source::test_snapshot(0);
+        let template = snap.icons[0].clone();
+        for i in 6..12 {
+            let mut entry = template.clone();
+            entry.key = 1000 + i as u64;
+            entry.id = StableId::from_program(r"C:\Fake\Many.exe", i as u32);
+            snap.icons.push(entry);
+        }
+        let ids: Vec<_> = snap.icons.iter().map(|ic| ic.id.clone()).collect();
+        for i in 6..12 { st.order.reorder(&ids, i, Dest::Strip, i); }
+        let _ = st.set_snapshot(Some(snap), Some(1920.0));
+        assert_eq!(st.lay.visible, (0..6).collect::<Vec<_>>());
+        assert_eq!(st.lay.overflow, (6..12).collect::<Vec<_>>());
+        st.visible_count = 12;
+        st.rearrange();
+        assert_eq!(st.lay.visible, (0..12).collect::<Vec<_>>());
+        assert!(!st.lay.chevron);
+        st.visible_count = 0;
+        st.rearrange();
+        assert_eq!(st.lay.overflow, (0..12).collect::<Vec<_>>());
+        assert!(st.lay.chevron);
+        st.visible_count = 6;
+        st.rearrange();
+        assert_eq!(st.lay.visible, (0..6).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn six_icons_fit_the_strip_and_each_has_a_picture() {
         let st = loaded(2560.0);
         assert_eq!(st.lay.visible, vec![0, 1, 2, 3, 4, 5]);
@@ -1521,7 +1698,7 @@ mod tests {
     #[test]
     fn on_a_narrow_screen_the_last_icons_go_to_the_overflow() {
         // 480 px work area: a quarter is 120 px: the chevron and four cells
-        let st = loaded(480.0);
+        let st = loaded(841.0);
         assert_eq!(st.lay.visible, vec![0, 1, 2, 3]);
         assert_eq!(st.lay.overflow, vec![4, 5]);
         // the screen grows again: they come back
@@ -1532,8 +1709,8 @@ mod tests {
 
     #[test]
     fn with_every_icon_shown_the_narrow_screen_holds_them_all_and_the_wide_one_too() {
-        // the same six icons on a 480 px screen (four cells at the cap): with the switch on all six stand, none waits in the panel
-        let mut st = loaded(480.0);
+        // the same six icons on a 841-unit screen (four cells at the cap): with the switch on all six stand, none waits in the panel
+        let mut st = loaded(841.0);
         assert_eq!((st.lay.visible.len(), st.lay.overflow.len()), (4, 2), "as before: the cap holds four");
         st.all_icons = true;
         st.limit = st.limit_for(None);
@@ -1544,7 +1721,7 @@ mod tests {
         assert_eq!(st.lay.extra_width(), 6.0 * 24.0 + 17.0, "the island grows by the whole strip");
         // and the switch off again puts the last two back in the panel, on the same narrow screen
         st.all_icons = false;
-        st.limit = st.limit_for(Some(480.0));
+        st.limit = st.limit_for(Some(841.0));
         st.rearrange();
         assert_eq!(st.lay.visible, vec![0, 1, 2, 3]);
         assert_eq!(st.lay.overflow, vec![4, 5]);
@@ -1571,7 +1748,7 @@ mod tests {
         let mut st = state(0.0);
         let _ = st.set_snapshot(Some(tray_source::test_snapshot(0)), Some(2560.0));
         assert!(st.lay.visible.is_empty() && st.lay.chevron);
-        let cap = ts::capacity(st.limit);
+        let cap = st.capacity();
         for (icon, want) in [(3usize, vec![3usize]), (0, vec![3, 0])] {
             let in_overflow = st.lay.overflow.contains(&icon);
             assert!(in_overflow);
@@ -1656,8 +1833,8 @@ mod tests {
     #[test]
     fn dropping_an_overflow_icon_on_the_end_gap_of_a_full_strip_shows_it() {
         // 480 px work area: a quarter is 120 px, the chevron and four cells; icons 4 and 5 are in the overflow
-        let mut st = loaded(480.0);
-        let cap = ts::capacity(st.limit);
+        let mut st = loaded(841.0);
+        let cap = st.capacity();
         assert_eq!((cap, st.lay.visible.len()), (4, 4));
         assert_eq!(st.lay.overflow, vec![4, 5]);
         let (dest, at) = ts::drop_move(&st.lay.visible, 4, true, DropTarget::Strip(4), cap).unwrap();
@@ -1666,7 +1843,7 @@ mod tests {
         assert_eq!(st.lay.visible.last(), Some(&4), "as its last cell");
         assert_eq!(st.lay.overflow.len(), 2, "the last icon of the strip made room by going to the overflow");
         // (before: the place past the shown icons, which un-hid it and left it in the overflow panel)
-        let mut st = loaded(480.0);
+        let mut st = loaded(841.0);
         let (dest, at) = ts::drop_move(&st.lay.visible, 4, true, DropTarget::Strip(4), usize::MAX).unwrap();
         let _ = st.move_icon(4, dest, at);
         assert!(!st.lay.visible.contains(&4));

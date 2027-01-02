@@ -18,10 +18,10 @@ use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/Himpq/rustyfiles";
 /// Fork candidates follow only the fork, including the Nightly setting. No separate nightly builds are published.
-/// All update downloads and application of cached packages are held until a fork trust verifier is implemented.
+/// Fork releases use the pinned GitHub-hosted provenance verifier for download and every pending apply.
 const NIGHTLY_REPO: &str = REPO;
-// Do not enable until the real signed-package acceptance/rejection and isolated apply path are validated.
-const FORK_UPDATES_TRUSTED: bool = false;
+// Enabled only in the separately tested production source pin; never relax verify_full.
+const FORK_UPDATES_TRUSTED: bool = true;
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -1071,23 +1071,16 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
     s.donate_seen = s.donate_seen.saturating_add(1);
 }
 
-/// The first window is about to open and this start will be counted once it is up ([`count_start`], after it): until then this
-/// keeps the window's own opening from counting the same start a second time (`count_window_from_none`).
-pub fn start_will_be_counted() {
-    START_COUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Counted at each start of the app that opens a window (not for test copies or a dialog-only start), once that window is open, so
-/// nothing of it stands before the window; the first start's question still comes after it (`ask_first_start`). The very first start
-/// of a new install also asks whether folders open in rustyfiles. Bookkeeping only: nothing drawn reads it but the strips, and no
-/// side effect does.
+/// Counted at each start of the app that opens a window (not for test copies or a dialog-only start). The very first start of a
+/// new install also asks whether folders open in rustyfiles (`ask_first_start`).
 pub fn count_start(cx: &mut gpui::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
+    START_COUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let now = chrono::Utc::now().timestamp_millis();
     let first = cx.global::<crate::settings::Settings>().first_start_ms == 0;
-    crate::settings::update_bookkeeping(cx, |s| {
+    crate::settings::update(cx, |s| {
         if s.first_start_ms == 0 {
             s.first_start_ms = now;
         }
@@ -1098,7 +1091,7 @@ pub fn count_start(cx: &mut gpui::App) {
     }
 }
 
-/// The window of a start that [`count_start`] counts once it is open: its opening is not counted a second time.
+/// The window of a start that [`count_start`] counted is about to open: its opening is not counted a second time.
 static START_COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a main window that opens while none is open is one more start. Pure.
@@ -1116,7 +1109,7 @@ pub fn count_window_from_none(cx: &mut gpui::App) {
     if !window_counts_as_a_start(test_copy, START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
-    crate::settings::update_bookkeeping(cx, |s| s.starts = s.starts.saturating_add(1));
+    crate::settings::update(cx, |s| s.starts = s.starts.saturating_add(1));
 }
 
 /// Whether the first start asks to take over folders: not for a portable copy (it leaves the registry alone), not when another
@@ -1626,6 +1619,10 @@ mod waiting_tests {
 
     #[test]
     fn prerelease_identifiers_follow_semver_order() {
+        assert!(newer_than_waiting("1.3.6-beta.4.himpq.1", "1.3.6-beta.4"));
+        assert!(newer_than_waiting("1.3.6-beta.5", "1.3.6-beta.4.himpq.9"));
+        assert!(!newer_than_waiting("1.3.6-beta.4", "1.3.6-beta.4.himpq.1"));
+        assert!(!newer_than_waiting("1.3.6+himpq.1", "1.3.6"));
         assert!(newer_than_waiting("1.4.0-rc.1", "1.4.0-beta.10"));
         assert!(newer_than_waiting("1.4.0-beta.1", "1.4.0-alpha.1"));
         assert!(newer_than_waiting("1.4.0-beta.alpha", "1.4.0-beta.2"));

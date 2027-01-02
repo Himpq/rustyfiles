@@ -412,6 +412,9 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_start_logo_round", Some(DockStart), Top),
     p("dock_leave_digits", Some(DockStart), Top),
     p("dock_start_main_only", Some(Dock), Child),
+    p("dock_hide_secondary_buttons", Some(Dock), Child),
+    p("dock_stable_hover", Some(Dock), Child),
+    p("dock_game_mode", Some(Dock), Child),
     p("dock_autohide", Some(Dock), Top),
     p("dock_autohide_keep_room", Some(Dock), Child),
     // (ticked for one screen in the Dock's own right-click menu, no row of the page draws it)
@@ -455,6 +458,11 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_apps_left", Some(DockStart), Top),
     p("dock_left_centre", Some(DockStart), Top),
     p("dock_left_centre_space", Some(DockStart), Child),
+    p("dock_balance", Some(DockStart), Child),
+    p("dock_gap_left", Some(DockStart), Child),
+    p("dock_gap_right", Some(DockStart), Child),
+    p("dock_shrink_left", Some(DockStart), Child),
+    p("dock_shrink_right", Some(DockStart), Child),
     p("dock_left_width", Some(DockStart), Child),
     p("dock_own_start", Some(DockStart), Top),
     p("dock_start_icon", Some(DockStart), Child),
@@ -476,6 +484,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // 1.3 dock/apps
     p("dock_hyperisland", Some(DockApps), Top),
     p("dock_hyperisland_lock_keys", Some(DockApps), Child),
+    p("dock_hyperisland_drives", Some(DockApps), Child),
     p("dock_hover_previews", Some(DockApps), Top),
     p("dock_preview_size", Some(DockApps), Child),
     p("dock_preview_open_ms", Some(DockApps), Child),
@@ -512,6 +521,9 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_tray_host", Some(DockTray), Top),
     p("dock_tray_all_icons", Some(DockTray), Child),
     p("dock_tray_compact", Some(DockTray), Child),
+    p("dock_tray_icon_gap", Some(DockTray), Child),
+    p("dock_tray_icon_size", Some(DockTray), Child),
+    p("dock_tray_visible_count", Some(DockTray), Child),
     p("dock_tray_two_rows", Some(DockTray), Child),
     p("dock_tray_chevron_left", Some(DockTray), Child),
     p("dock_status_order", Some(DockTray), Top),
@@ -965,6 +977,7 @@ pub(crate) enum Needs {
     /// space between the two is a setting only then; with Start at the left and the apps in the middle the screen decides it, and
     /// the row looked broken (issue 3158).
     StartBeside,
+    Balance,
     /// rustyfiles is the Windows shell: the two keys left to another program (issue 4296) are Windows' own otherwise.
     AsShell,
     /// The same, and our clipboard history (which takes Win+V while it is on) off.
@@ -1001,7 +1014,8 @@ impl Needs {
             Needs::WinKey => s.dock_enabled && s.dock_own_start && s.shell_win_key,
             Needs::Switcher => s.dock_enabled && s.shell_own_switcher,
             Needs::TrayHost => s.dock_enabled && s.shell_tray_host,
-            Needs::StartBeside => s.dock_enabled && (s.dock_apps_left || s.dock_left_centre),
+            Needs::Balance => s.dock_enabled && s.dock_balance_gaps().is_some(),
+            Needs::StartBeside => s.dock_enabled && s.dock_balance_gaps().is_none() && (s.dock_apps_left || s.dock_left_centre),
             Needs::AsShell => as_shell(),
             Needs::AsShellNoHistory => as_shell() && !s.shell_clip_panel,
             Needs::SeparateIslands => s.dock_enabled && !s.dock_unified && !s.dock_backdrop_always,
@@ -1022,7 +1036,7 @@ impl Needs {
             }),
             Needs::Switcher => Some(|s| s.shell_own_switcher = true),
             Needs::TrayHost => Some(|s| s.shell_tray_host = true),
-            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands | Needs::NormalBatteryIcon => None,
+            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Balance | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands | Needs::NormalBatteryIcon => None,
         }
     }
 
@@ -1035,7 +1049,8 @@ impl Needs {
             Needs::HyperIsland => t!("HyperIsland kapalı: bu ayar yalnızca HyperIsland açıkken işe yarar."),
             Needs::Glass => t!("Dock düz ya da performans kipindeyken cam yoktur: bu ayar yalnızca Dock'un adaları camken işe yarar."),
             Needs::Taskbar => t!("Windows görev çubuğu gizlenmiyor: bu ayar yalnızca “Dock çalışırken Windows görev çubuğunu gizle” açıkken işe yarar."),
-            Needs::StartBeside => t!("Görev çubuğu düzeni “Başlat solda, uygulamalar ortada”: bu ayar yalnızca Başlat ile uygulamalar yan yana dururken işe yarar."),
+            Needs::Balance => t!("Yatay Dock’ta uygulamaları ortaya hizalayın, adaları ayrı tutun ve Uygulamaları ortada tut seçeneğini açın."),
+            Needs::StartBeside => t!("Bu ayar yalnızca Başlat ve uygulamalar yan yanayken geçerlidir. Uygulamaları ortada tut açıksa soldaki boşluğu kullanın."),
             Needs::AsShell => t!("Yalnızca rustyfiles Windows kabuğuyken işe yarar."),
             Needs::AsShellNoHistory => t!("rustyfiles pano geçmişi açıkken Win+V onundur."),
             Needs::OwnStart => t!("Windows'un Başlat menüsü seçili: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” açıkken işe yarar."),
