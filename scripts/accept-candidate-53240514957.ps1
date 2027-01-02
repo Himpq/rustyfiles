@@ -104,7 +104,7 @@ Copy-Item -LiteralPath $full -Destination $cached
 Assert-Hash $cached $asset[0].SHA256 $asset[0].Size
 Write-Host 'LEGACY_CACHE_COLLISION_REJECT_AND_REPLACE_PASS (harness, not integrated client)'
 function Apply-Full([string]$Package,[string]$Name) {
-  $arg='--silent apply --rootDir "'+$install+'" --packageDir "'+$packages+'" --package "'+$Package+'" --norestart'
+  $arg='apply --package "'+$Package+'" --silent --norestart --root "'+$install+'" --packageDir "'+$packages+'"'
   Run-Exe $update $arg $Name
 }
 Apply-Full $cached 'apply genuine fork full package'
