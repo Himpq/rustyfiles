@@ -73,9 +73,15 @@ Write-Host "PACKAGE_BINDING_PASS: oldExe=$oldExeHash newExe=$newExeHash"
 Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
 Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
 function Run-Exe([string]$Exe,[string]$Args,[string]$Name) {
-  $p=Start-Process -FilePath $Exe -ArgumentList $Args -WindowStyle Hidden -PassThru
+  $out=Join-Path $base 'update-stdout.txt'
+  $err=Join-Path $base 'update-stderr.txt'
+  $p=Start-Process -FilePath $Exe -ArgumentList $Args -WorkingDirectory (Split-Path $Exe -Parent) -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
   if (-not $p.WaitForExit(180000)) { throw "$Name timed out" }
-  if ($p.ExitCode -ne 0) { throw "$Name exit $($p.ExitCode)" }
+  foreach($file in @($out,$err)){ if(Test-Path -LiteralPath $file){ Get-Content -LiteralPath $file | Write-Host } }
+  if ($p.ExitCode -ne 0) {
+    Get-ChildItem -LiteralPath $install -File -Filter '*.log' | ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 60 | Write-Host }
+    throw "$Name exit $($p.ExitCode)"
+  }
 }
 function Assert-Installed([string]$Version,[string]$Hash) {
   $manifest = Join-Path $install 'current\sq.version'
