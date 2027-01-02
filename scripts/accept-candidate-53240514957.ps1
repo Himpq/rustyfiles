@@ -72,10 +72,10 @@ Write-Host "PACKAGE_BINDING_PASS: oldExe=$oldExeHash newExe=$newExeHash"
 # Do not pass the read-only credential to applications.
 Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
 Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
-function Run-Exe([string]$Exe,[string]$Args,[string]$Name) {
+function Run-Exe([string]$Exe,[string]$CommandLine,[string]$Name) {
   $out=Join-Path $base 'update-stdout.txt'
   $err=Join-Path $base 'update-stderr.txt'
-  $p=Start-Process -FilePath $Exe -ArgumentList $Args -WorkingDirectory (Split-Path $Exe -Parent) -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
+  $p=Start-Process -FilePath $Exe -ArgumentList $CommandLine -WorkingDirectory (Split-Path $Exe -Parent) -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
   if (-not $p.WaitForExit(180000)) { throw "$Name timed out" }
   foreach($file in @($out,$err)){ if(Test-Path -LiteralPath $file){ Get-Content -LiteralPath $file | Write-Host } }
   if ($p.ExitCode -ne 0) {
