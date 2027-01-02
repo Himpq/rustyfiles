@@ -32,8 +32,8 @@ function Test-ForkAttestation([string]$File,[bool]$Accept) {
   $ok = $LASTEXITCODE -eq 0
   if ($ok -ne $Accept) { throw "Unexpected attestation result: $(Split-Path $File -Leaf)" }
 }
-& gh release download candidate-v1.3.6-beta.4 --repo Himpq/rustyfiles --dir $new.FullName --pattern $fullName --pattern 'releases.win.json' --pattern 'source-provenance.json'
-Check-Gh 'candidate draft download'
+& gh run download 53240514957 --repo Himpq/rustyfiles --name candidate-1.3.6-beta.4 --dir $new.FullName
+Check-Gh 'original candidate workflow artifact download'
 & gh release download v1.3.5 --repo gelenmedya/rustyfiles --dir $old.FullName --pattern $oldFullName --pattern 'rustyfiles-win-Setup.exe'
 Check-Gh 'official prior release'
 & gh release download v1.3.6-beta.4 --repo gelenmedya/rustyfiles --dir $officialSame.FullName --pattern $fullName
