@@ -419,8 +419,22 @@ impl UpdateManager {
         let partial_file = final_target_file.with_extension("partial");
 
         if final_target_file.exists() {
-            info!("Package already exists on disk, skipping download: '{:?}'", final_target_file);
-            return Ok(());
+            if self.inner.source.reuse_cached_release(&update.TargetFullRelease, &final_target_file)? {
+                info!("Package already exists on disk, skipping download: '{:?}'", final_target_file);
+                return Ok(());
+            }
+            // The source explicitly rejected these bytes. Keep the old file recoverable and do not
+            // treat it as a Velopack package or delete unrelated files. The existing lock spans
+            // inspection, quarantine, replacement download and final rename.
+            let meta = fs::symlink_metadata(&final_target_file)?;
+            if !meta.is_file() || meta.file_type().is_symlink()
+                || Path::new(name).file_name() != Some(OsStr::new(name))
+            {
+                return Err(Error::Other("Refusing to quarantine a nonordinary cached package".into()));
+            }
+            let rejected = packages_dir.join(format!("{name}.rejected-{}", uuid::Uuid::new_v4()));
+            fs::rename(&final_target_file, &rejected)?;
+            info!("Quarantined rejected cached package: '{:?}'", rejected);
         }
 
         let old_nupkg_pattern = format!("{}/*.nupkg", packages_dir.to_string_lossy());
@@ -813,4 +827,67 @@ fn an_update_from_a_local_feed() {
     let waiting = um.get_update_pending_restart().expect("the downloaded update waits for the restart");
     assert_eq!(waiting.Version, info.TargetFullRelease.Version);
     println!("waiting for the restart: {}", waiting.Version);
+}
+
+#[cfg(test)]
+mod cached_reuse_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const OLD: &[u8] = b"old official fixture";
+    const NEW: &[u8] = b"new candidate fixture";
+    struct CheckingSource { allow: bool, fail: bool, downloads: Arc<AtomicUsize>, packages: PathBuf }
+    impl UpdateSource for CheckingSource {
+        fn get_release_feed(&self, _: &str, _: &Manifest, _: &str) -> Result<VelopackAssetFeed, Error> { unreachable!() }
+        fn reuse_cached_release(&self, _: &VelopackAsset, f: &Path) -> Result<bool, Error> {
+            // Callback must run under the same Velopack package lock as download.
+            #[cfg(windows)]
+            assert!(crate::lockfile::LockFile::try_acquire_lock(self.packages.join(".velopack_lock")).is_err());
+            if self.fail { return Err(Error::Other("verifier unavailable".into())); }
+            Ok(self.allow && fs::read(f)? == NEW)
+        }
+        fn download_release_entry(&self, _: &VelopackAsset, f: &Path, _: Option<Sender<i16>>) -> Result<(), Error> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            fs::write(f, NEW)?;
+            Ok(())
+        }
+    }
+    #[test]
+    fn rejects_collision_under_lock_and_preserves_quarantine() {
+        test_case(false, OLD, false, true);
+    }
+    #[test]
+    fn reuses_matching_cache_and_refusal_leaves_file_untouched() {
+        test_case(true, NEW, false, false);
+        test_case(true, OLD, true, false);
+    }
+    fn test_case(allow: bool, bytes: &[u8], fail: bool, migrate: bool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let packages = root.join("packages");
+        let current = root.join("current");
+        let update = root.join("Update.exe");
+        fs::create_dir_all(&packages).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(&update, b"fixture only, never executed").unwrap();
+        fs::write(current.join("sq.version"), b"<package><metadata><id>rustyfiles</id><version>1.3.5</version><mainExe>rustyfiles.exe</mainExe><channel>win</channel></metadata></package>").unwrap();
+        let name = "rustyfiles-1.3.6-full.nupkg";
+        let cached = packages.join(name);
+        fs::write(&cached, bytes).unwrap();
+        fs::write(root.join("state.txt"), b"keep").unwrap();
+        let config = VelopackLocatorConfig { RootAppDir: root.into(), UpdateExePath: update, PackagesDir: packages.clone(), ManifestPath: current.join("sq.version"), CurrentBinaryDir: current, IsPortable: false };
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let source = CheckingSource { allow, fail, downloads: downloads.clone(), packages: packages.clone() };
+        let um = UpdateManager::new(source, None, Some(config)).unwrap();
+        let asset = VelopackAsset { PackageId: "rustyfiles".into(), Version: "1.3.6".into(), Type: "Full".into(), FileName: name.into(), SHA256: Sha256::digest(NEW).iter().map(|b| format!("{b:02x}")).collect::<String>(), Size: NEW.len() as u64, ..Default::default() };
+        let result = um.download_updates(&UpdateInfo::new_full(asset, false), None);
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(downloads.load(Ordering::SeqCst), usize::from(migrate));
+        assert_eq!(fs::read(&cached).unwrap(), if migrate { NEW } else { bytes });
+        let quarantine: Vec<_> = fs::read_dir(&packages).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".rejected-")).collect();
+        assert_eq!(quarantine.len(), usize::from(migrate));
+        if migrate { assert_eq!(fs::read(quarantine[0].path()).unwrap(), OLD); }
+        assert_eq!(fs::read(root.join("state.txt")).unwrap(), b"keep");
+    }
 }

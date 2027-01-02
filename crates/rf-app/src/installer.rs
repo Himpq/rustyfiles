@@ -3,6 +3,9 @@
 //! A copy that wasn't installed by Velopack (a dev build, scripts/install.ps1) runs without
 //! updates.
 
+#[path = "fork_trust.rs"]
+mod fork_trust;
+
 use crate::settings::SettingsExt as _;
 use std::path::Path;
 use std::sync::Mutex;
@@ -17,6 +20,7 @@ pub const REPO: &str = "https://github.com/Himpq/rustyfiles";
 /// Fork candidates follow only the fork, including the Nightly setting. No separate nightly builds are published.
 /// All update downloads and application of cached packages are held until a fork trust verifier is implemented.
 const NIGHTLY_REPO: &str = REPO;
+// Do not enable until the real signed-package acceptance/rejection and isolated apply path are validated.
 const FORK_UPDATES_TRUSTED: bool = false;
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
@@ -71,13 +75,10 @@ pub fn startup() {
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let (dismissed, channel) = crate::settings::Settings::update_choices_only();
     set_update_channel(channel);
-    // (a beta also asks: a nightly build from before it, downloaded earlier, must not be put over it, issue 6384; and so does any copy
-    // with a test build waiting: it may be one from a channel the user has left since)
-    let asks = dismissed.is_some() || (is_beta(env!("CARGO_PKG_VERSION")) && !is_nightly(env!("CARGO_PKG_VERSION"))) || test_build_waits();
-    let pending = asks.then(manager).flatten().and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
-    let refused = pending.as_deref().is_some_and(|v| !takes(v));
+    // Never let Velopack choose an unchecked cached package by itself. Verify and apply the exact asset below.
+    let restarted = std::env::var_os("VELOPACK_RESTART").is_some();
     VelopackApp::build()
-        .set_auto_apply_on_startup(FORK_UPDATES_TRUSTED && !refused && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
+        .set_auto_apply_on_startup(false)
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
         .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
@@ -86,6 +87,20 @@ pub fn startup() {
         })
         .on_before_uninstall_fast_callback(|_| before_uninstall())
         .run();
+    if FORK_UPDATES_TRUSTED && !restarted && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none()
+        && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), None, None)
+    {
+        if let Some(um) = manager() {
+            if let Some(asset) = waiting_update(&um) {
+                if applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), Some(&asset.Version), dismissed.as_deref()) {
+                    if let Err(e) = um.apply_updates_and_restart_with_args(&asset, std::env::args_os().skip(1)) {
+                        log::warn!("fork update: verified startup apply failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 /// Registrations that are on follow this install: the default file manager, DirectLook's start
@@ -375,18 +390,12 @@ fn takes(version: &str) -> bool {
     channel_takes(update_channel(), version, env!("CARGO_PKG_VERSION"), env!("RUSTYFILES_BUILT").parse().unwrap_or(0))
 }
 
-/// Whether the folder of downloaded updates holds a test build, by its file names (a start waits for this: no package is opened).
-fn test_build_waits() -> bool {
-    let packages = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("packages")));
-    packages.and_then(|dir| std::fs::read_dir(dir).ok()).is_some_and(|files| {
-        files.flatten().any(|f| f.file_name().to_string_lossy().strip_suffix("-full.nupkg").is_some_and(|n| n.contains("-beta") || n.contains("-nightly")))
-    })
-}
-
 /// The downloaded update that waits for the restart, unless this copy does not take it (any more, see [`takes`]).
 fn waiting_update(um: &UpdateManager) -> Option<VelopackAsset> {
     if !FORK_UPDATES_TRUSTED { return None; }
-    um.get_update_pending_restart().filter(|a| takes(&a.Version))
+    um.get_update_pending_restart().filter(|a| {
+        takes(&a.Version) && fork_trust::pending_path(a).and_then(|p| fork_trust::verify_full(&p, a, &um.get_current_version_as_string(), false)).is_ok()
+    })
 }
 
 /// The two feeds of the Nightly channel as one. One that cannot be read leaves the other's releases, and only both failing is a
@@ -421,12 +430,22 @@ impl UpdateSource for ChannelSource {
             let tags = release_tags(repo, self.channel, github_releases(repo, 10, CHECK_TIMEOUT), |url| read_public(url))?;
             release_feed(repo, channel, &app.version.to_string(), tags, |url| read_public(url))
         };
-        let releases = read(REPO);
+        let mut releases = read(REPO);
+        if let Ok(feed) = &mut releases {
+            feed.Assets.retain(|asset| fork_trust::valid_full(asset, &app.version.to_string(), true));
+        }
         if self.channel == crate::settings::UpdateChannel::Nightly && NIGHTLY_REPO != REPO {
             nightly_feed(releases, read(NIGHTLY_REPO))
         } else {
             releases
         }
+    }
+
+    fn reuse_cached_release(&self, asset: &VelopackAsset, local_file: &Path) -> Result<bool, velopack::Error> {
+        if !FORK_UPDATES_TRUSTED {
+            return Err(velopack::Error::Other("Fork candidate: update verification is not yet configured".into()));
+        }
+        fork_trust::reuse_cached_release(local_file, asset, env!("CARGO_PKG_VERSION"))
     }
 
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
@@ -435,12 +454,16 @@ impl UpdateSource for ChannelSource {
         }
         // Each manifest is matched to its v{version} tag below. Even a later click on Download needs no API call or URL cache.
         let repo = if is_nightly(&asset.Version) { NIGHTLY_REPO } else { REPO };
+        if !fork_trust::valid_full(asset, env!("CARGO_PKG_VERSION"), true) {
+            return Err(velopack::Error::Other("Fork update rejected: invalid full package metadata".into()));
+        }
         let url = format!("{repo}/releases/download/v{}/{}", asset.Version, asset.FileName);
         download_url_to_file(&url, local_file, None, |pct| {
             if let Some(tx) = &progress_sender {
                 let _ = tx.send(pct);
             }
-        })
+        })?;
+        fork_trust::verify_full(local_file, asset, env!("CARGO_PKG_VERSION"), true)
     }
 }
 
@@ -872,7 +895,11 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
             set(progress_state(&pv, pct));
         }
     });
-    let result = um.download_updates(&info, Some(tx));
+    let result = um.download_updates(&info, Some(tx)).and_then(|()| {
+        let asset = &info.TargetFullRelease;
+        let path = fork_trust::pending_path(asset)?;
+        fork_trust::verify_full(&path, asset, &um.get_current_version_as_string(), true)
+    });
     let _ = progress.join();
     match result {
         Ok(()) => {
@@ -970,6 +997,10 @@ pub fn restart_to_update() {
         set(State::Idle);
         return;
     };
+    if let Err(e) = fork_trust::pending_path(&asset).and_then(|path| fork_trust::verify_full(&path, &asset, &um.get_current_version_as_string(), false)) {
+        set(State::Failed(e.to_string()));
+        return;
+    }
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
     std::thread::sleep(Duration::from_millis(300));
     // the dock is its own process and holds the exe open too; the new version's start brings it back

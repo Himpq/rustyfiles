@@ -27,6 +27,10 @@ pub trait UpdateSource: Send + Sync {
     /// Retrieve the list of available remote releases from the package source. These releases
     /// can subsequently be downloaded with download_release_entry.
     fn get_release_feed(&self, channel: &str, app: &bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, Error>;
+    /// Decide whether an existing full package may be reused, under the manager's package lock.
+    /// False quarantines only the colliding package; errors leave it untouched and stop.
+    /// Default preserves existing behavior for ordinary sources.
+    fn reuse_cached_release(&self, _asset: &VelopackAsset, _local_file: &Path) -> Result<bool, Error> { Ok(true) }
     /// Download the specified VelopackAsset to the provided local file path.
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<Sender<i16>>) -> Result<(), Error>;
 }
