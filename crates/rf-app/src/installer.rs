@@ -424,6 +424,22 @@ fn read_public(url: &str) -> Result<String, velopack::Error> {
     download_url_as_string(url, Some(&options))
 }
 
+/// Both the disabled candidate and enabled production builds must enter through the same gate.
+fn require_fork_update_gate(enabled: bool) -> Result<(), velopack::Error> {
+    if enabled { Ok(()) } else {
+        Err(velopack::Error::Other("Fork candidate: update verification is not yet configured".into()))
+    }
+}
+
+/// Checks metadata only. Even after this succeeds, the downloaded package must pass verify_full.
+fn validate_fork_download(enabled: bool, asset: &VelopackAsset, current: &str) -> Result<(), velopack::Error> {
+    require_fork_update_gate(enabled)?;
+    if !fork_trust::valid_full(asset, current, true) {
+        return Err(velopack::Error::Other("Fork update rejected: invalid full package metadata".into()));
+    }
+    Ok(())
+}
+
 impl UpdateSource for ChannelSource {
     fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, _staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
         let read = |repo| {
@@ -442,21 +458,14 @@ impl UpdateSource for ChannelSource {
     }
 
     fn reuse_cached_release(&self, asset: &VelopackAsset, local_file: &Path) -> Result<bool, velopack::Error> {
-        if !FORK_UPDATES_TRUSTED {
-            return Err(velopack::Error::Other("Fork candidate: update verification is not yet configured".into()));
-        }
+        require_fork_update_gate(FORK_UPDATES_TRUSTED)?;
         fork_trust::reuse_cached_release(local_file, asset, env!("CARGO_PKG_VERSION"))
     }
 
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
-        if !FORK_UPDATES_TRUSTED {
-            return Err(velopack::Error::Other("Fork candidate: update verification is not yet configured".into()));
-        }
+        validate_fork_download(FORK_UPDATES_TRUSTED, asset, env!("CARGO_PKG_VERSION"))?;
         // Each manifest is matched to its v{version} tag below. Even a later click on Download needs no API call or URL cache.
         let repo = if is_nightly(&asset.Version) { NIGHTLY_REPO } else { REPO };
-        if !fork_trust::valid_full(asset, env!("CARGO_PKG_VERSION"), true) {
-            return Err(velopack::Error::Other("Fork update rejected: invalid full package metadata".into()));
-        }
         let url = format!("{repo}/releases/download/v{}/{}", asset.Version, asset.FileName);
         download_url_to_file(&url, local_file, None, |pct| {
             if let Some(tx) = &progress_sender {
@@ -1298,14 +1307,48 @@ mod tests {
     }
 
     #[test]
+    fn fork_gate_rejects_disabled_updates_and_enabled_bad_metadata() {
+        let asset = velopack::VelopackAsset {
+            PackageId: "rustyfiles".into(),
+            Version: "1.3.6-beta.4".into(),
+            Type: "Full".into(),
+            FileName: "rustyfiles-1.3.6-beta.4-full.nupkg".into(),
+            SHA256: "a".repeat(64),
+            Size: 5,
+            ..Default::default()
+        };
+        let invalid = velopack::VelopackAsset::default();
+        for candidate in [&asset, &invalid] {
+            let err = super::validate_fork_download(false, candidate, "1.3.5").unwrap_err();
+            assert!(err.to_string().contains("verification is not yet configured"));
+        }
+        assert!(super::validate_fork_download(true, &asset, "1.3.5").is_ok());
+        let err = super::validate_fork_download(true, &invalid, "1.3.5").unwrap_err();
+        assert!(err.to_string().contains("invalid full package metadata"));
+        let err = super::validate_fork_download(true, &asset, &asset.Version).unwrap_err();
+        assert!(err.to_string().contains("invalid full package metadata"));
+    }
+
+    #[test]
     fn fork_candidate_never_downloads_unverified_packages() {
         assert_eq!(super::REPO, "https://github.com/Himpq/rustyfiles");
         assert_eq!(super::NIGHTLY_REPO, super::REPO);
         use velopack::sources::UpdateSource;
+        let nonexistent = std::env::temp_dir().join(format!("rf-fork-invalid-{}.nupkg", std::process::id()));
+        assert!(!nonexistent.exists());
         for channel in [crate::settings::UpdateChannel::Stable, crate::settings::UpdateChannel::Canary, crate::settings::UpdateChannel::Nightly] {
             let source = super::ChannelSource { channel };
-            let err = source.download_release_entry(&velopack::VelopackAsset::default(), std::path::Path::new("not-written.nupkg"), None).unwrap_err();
-            assert!(err.to_string().contains("verification is not yet configured"));
+            let invalid = velopack::VelopackAsset::default();
+            let err = source.download_release_entry(&invalid, &nonexistent, None).unwrap_err();
+            let cache_err = source.reuse_cached_release(&invalid, &nonexistent).unwrap_err();
+            if super::FORK_UPDATES_TRUSTED {
+                assert!(err.to_string().contains("invalid full package metadata"));
+                assert!(cache_err.to_string().contains("invalid cached release metadata"));
+            } else {
+                assert!(err.to_string().contains("verification is not yet configured"));
+                assert!(cache_err.to_string().contains("verification is not yet configured"));
+            }
+            assert!(!nonexistent.exists());
         }
     }
 
