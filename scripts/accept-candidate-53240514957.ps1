@@ -123,3 +123,5 @@ Apply-Full $originalCached 'explicit rollback to pinned official full package'
 Assert-Installed '1.3.5' $oldExeHash
 Write-Host 'EXPLICIT_ROLLBACK_PASS (not automatic downgrade)'
 Write-Host 'ISOLATED_ACCEPTANCE_PASS: package, cache collision, actual updater, rollback, external state unchanged'
+# The expected negative attestation leaves LASTEXITCODE=1; all checked assertions have passed above.
+exit 0
