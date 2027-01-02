@@ -1,4 +1,4 @@
-name: One fork release candidate
+name: One verified fork production release
 on:
   # Independent, synthetic trust-chain test. Does not invoke application build or publish anything.
   workflow_dispatch:
@@ -13,11 +13,15 @@ on:
       version:
         type: string
         required: false
-      validation_only:
-        description: Build, test, pack and attest without creating or changing any draft
+      baseline:
+        description: Older exact official tag for isolated update/rollback
+        type: string
+        required: false
+      publish_release:
+        description: Publish only after independent attestation and isolated acceptance
         type: boolean
         required: true
-        default: true
+        default: false
   workflow_call:
     inputs:
       tag:
@@ -26,10 +30,16 @@ on:
       version:
         type: string
         required: true
-      validation_only:
+      baseline:
+        type: string
+        required: true
+      publish_release:
         type: boolean
         default: false
 permissions: {}
+concurrency:
+  group: candidate-${{ inputs.version || 'probe' }}
+  cancel-in-progress: false
 jobs:
   build:
     if: inputs.probe_only != true && github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
@@ -38,30 +48,46 @@ jobs:
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Fetch exactly the official release and reviewed fork patch
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           RELEASE_VERSION: ${{ inputs.version }}
+          BASELINE_TAG: ${{ inputs.baseline }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-beta\.(0|[1-9]\d*))?$' -or $env:RELEASE_TAG -cne "v$env:RELEASE_VERSION") { throw 'Invalid release tag' }
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-beta\.(0|[1-9]\d*))?$' -or $env:BASELINE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-beta\.(0|[1-9]\d*))?$') { throw 'Invalid release/baseline tag' }
+          $official = $env:RELEASE_TAG.Substring(1)
+          if ($env:RELEASE_VERSION -ceq $official -and $env:BASELINE_TAG -ceq $env:RELEASE_TAG) { throw 'Update target must be newer than rollback baseline' }
+          python -c "import sys;sys.path.insert(0,'scripts');from fork_version import allowed;assert allowed(sys.argv[1],sys.argv[2])" $official $env:RELEASE_VERSION
           git init source
           Set-Location source
           git fetch --no-tags https://github.com/gelenmedya/rustyfiles.git "refs/tags/$($env:RELEASE_TAG)"
           $release = git rev-parse 'FETCH_HEAD^{commit}'
           git fetch --no-tags https://github.com/Himpq/rustyfiles.git refs/heads/fork-source:refs/remotes/fork/source
-          $base = '0e11036419d8a3cb2aa29f7627eb4f0e7be4904c'
-          $patch = '6fb8a0da691582e44c24573fbaed51de61cfc82e'
+          $base = 'afa45551decacd9ea1522b6738dee3bafb342db5'
+          $patch = '30ec35b334d81e1772c10046543062f64bba906a'
           git merge-base --is-ancestor $patch refs/remotes/fork/source
           # Apply the reviewed patch to the release's exact tree. Conflicts end the job, not hand-wave resolutions.
+          git merge-base --is-ancestor $base $release
           $tree = git merge-tree --write-tree "--merge-base=$base" $release $patch
           if ($tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Patch merge did not yield a clean tree' }
           $commit = git -c user.name='Fork candidate build' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree $tree -p $release -p $patch -m "Candidate $env:RELEASE_TAG"
           git checkout --detach $commit
+          if (-not (Select-String -LiteralPath 'crates/rf-app/src/installer.rs' -SimpleMatch 'const FORK_UPDATES_TRUSTED: bool = true;')) { throw 'Production gate is not enabled in reviewed source' }
+          python "$env:GITHUB_WORKSPACE/scripts/fork_version.py" . $official $env:RELEASE_VERSION
+          if ($official -cne $env:RELEASE_VERSION) {
+            git add -- Cargo.toml Cargo.lock
+            git -c user.name='Fork candidate build' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Stamp fork version $env:RELEASE_VERSION"
+          }
+          $buildCommit=git rev-parse HEAD
+          $buildTree=git rev-parse 'HEAD^{tree}'
           python -c "import tomllib,os; assert tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version']==os.environ['RELEASE_VERSION']"
-          @{ upstream_tag=$env:RELEASE_TAG; upstream_commit=$release; reviewed_patch=$patch; source_tree=$tree; source_commit=$commit; controller_commit=$env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:GITHUB_WORKSPACE/source-provenance.json"
+          @{ upstream_tag=$env:RELEASE_TAG; upstream_commit=$release; reviewed_patch=$patch; source_tree=$tree; source_commit=$commit; build_tree=$buildTree; build_commit=$buildCommit; release_version=$env:RELEASE_VERSION; controller_commit=$env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:GITHUB_WORKSPACE/source-provenance.json"
       - name: Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -69,6 +95,24 @@ jobs:
       - name: Test workspace
         working-directory: source
         run: cargo test --workspace --locked
+      - name: Collect the already-built isolated client trust test executable
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $json=cargo test --locked -p rf-app --lib --no-run --message-format=json
+          $test=@($json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'rf_app' -and $_.profile.test -eq $true -and $_.executable })
+          if($test.Count -ne 1){throw 'Cannot identify one real client test executable'}
+          $dst=Join-Path $env:GITHUB_WORKSPACE 'client-test'
+          New-Item -ItemType Directory $dst | Out-Null
+          Copy-Item -LiteralPath $test[0].executable -Destination (Join-Path $dst 'client-trust-tests.exe')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: client-test-${{ inputs.version }}
+          path: client-test/client-trust-tests.exe
+          if-no-files-found: error
+          retention-days: 3
       - name: Build x64
         working-directory: source
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
@@ -126,11 +170,11 @@ jobs:
           path: candidate/*
           if-no-files-found: error
           retention-days: 14
-  attest-and-draft:
+  attest:
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       actions: read
       id-token: write
       attestations: write
@@ -139,35 +183,87 @@ jobs:
         with:
           name: candidate-${{ inputs.version }}
           path: candidate
-      - name: Attest the candidate files
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: client-test-${{ inputs.version }}
+          path: client-test
+      - name: Attest the candidate and test executable
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
-          subject-path: candidate/*
-      - name: Verify the workflow identity and each artifact before the draft
+          subject-path: |
+            candidate/*
+            client-test/*
+      - name: Verify exact workflow identity and all artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in candidate/* client-test/*; do
+            gh attestation verify "$f" --repo Himpq/rustyfiles --signer-workflow Himpq/rustyfiles/.github/workflows/candidate.yml --source-ref refs/heads/automation --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+  accept:
+    needs: attest
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-${{ inputs.version }}
+          path: candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: client-test-${{ inputs.version }}
+          path: client-test
+      - name: Exercise the actual client verifier and isolated portable update/rollback
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          BASELINE_TAG: ${{ inputs.baseline }}
+        run: ./scripts/accept-production.ps1
+  publish:
+    needs: accept
+    if: inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-${{ inputs.version }}
+          path: candidate
+      - name: Publish only the independently accepted and attested exact artifacts
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.tag }}
-          VALIDATION_ONLY: ${{ inputs.validation_only }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == "v$RELEASE_VERSION" && "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]
+          [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*)(\.himpq\.[1-9][0-9]*)?)?$ ]]
           for f in candidate/*; do
-            gh attestation verify "$f" --repo Himpq/rustyfiles --signer-workflow Himpq/rustyfiles/.github/workflows/candidate.yml --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+            gh attestation verify "$f" --repo Himpq/rustyfiles --signer-workflow Himpq/rustyfiles/.github/workflows/candidate.yml --source-ref refs/heads/automation --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
           done
           (cd candidate && sha256sum * > SHA256SUMS.txt)
-          if [[ "$VALIDATION_ONLY" == true ]]; then
-            echo 'Validation-only run; no draft or release changes.'
-            exit 0
+          tag="v$RELEASE_VERSION"
+          if gh release view "$tag" --repo Himpq/rustyfiles >/dev/null 2>&1; then
+            echo 'Existing production tag/draft detected; refusing overwrite.' >&2
+            exit 1
           fi
-          # Draft-only: candidate-* tags are deliberately not recognized by the updater.
-          # Never overwrite, publish, mark latest, or sign as the upstream publisher.
-          if gh release view "candidate-$RELEASE_TAG" --repo Himpq/rustyfiles >/dev/null 2>&1; then
-            echo 'Candidate already exists; leaving it untouched.'
-            exit 0
-          fi
-          gh release create "candidate-$RELEASE_TAG" candidate/* --repo Himpq/rustyfiles --draft --target "$GITHUB_SHA" --title "Unsigned fork candidate $RELEASE_VERSION" --notes "Automated tests/packaging and GitHub provenance verification passed. Upstream source and exact fork patch are recorded in source-provenance.json. Not Authenticode-signed; not for automatic installation. Candidate tags never enter the updater."
+          flags=(--latest=false)
+          if [[ "$RELEASE_VERSION" == *-beta.* ]]; then flags+=(--prerelease); else flags=(--latest); fi
+          gh release create "$tag" candidate/* --repo Himpq/rustyfiles --draft --target "$GITHUB_SHA" --title "RustyFiles Himpq fork $RELEASE_VERSION" --notes "Fork of official $RELEASE_TAG, with reviewed local changes. Built and tested on GitHub-hosted runners; every update package has verified Sigstore build provenance. Not Authenticode-signed. The updater requires the pinned fork provenance." "${flags[@]}"
+          gh release edit "$tag" --repo Himpq/rustyfiles --draft=false "${flags[@]}"
   trust-probe:
     if: inputs.probe_only == true && github.repository == 'Himpq/rustyfiles' && github.ref == 'refs/heads/automation'
     runs-on: ubuntu-latest
