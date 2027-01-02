@@ -7,6 +7,17 @@ on:
         type: boolean
         required: true
         default: true
+      tag:
+        type: string
+        required: false
+      version:
+        type: string
+        required: false
+      validation_only:
+        description: Build, test, pack and attest without creating or changing any draft
+        type: boolean
+        required: true
+        default: true
   workflow_call:
     inputs:
       tag:
@@ -15,6 +26,9 @@ on:
       version:
         type: string
         required: true
+      validation_only:
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   build:
@@ -39,7 +53,7 @@ jobs:
           $release = git rev-parse 'FETCH_HEAD^{commit}'
           git fetch --no-tags https://github.com/Himpq/rustyfiles.git refs/heads/fork-source:refs/remotes/fork/source
           $base = '0e11036419d8a3cb2aa29f7627eb4f0e7be4904c'
-          $patch = '3df3dc12bff83d59d2001fde07f017c4a28f0b70'
+          $patch = '6fb8a0da691582e44c24573fbaed51de61cfc82e'
           git merge-base --is-ancestor $patch refs/remotes/fork/source
           # Apply the reviewed patch to the release's exact tree. Conflicts end the job, not hand-wave resolutions.
           $tree = git merge-tree --write-tree "--merge-base=$base" $release $patch
@@ -134,6 +148,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.tag }}
+          VALIDATION_ONLY: ${{ inputs.validation_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -142,6 +157,10 @@ jobs:
             gh attestation verify "$f" --repo Himpq/rustyfiles --signer-workflow Himpq/rustyfiles/.github/workflows/candidate.yml --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
           done
           (cd candidate && sha256sum * > SHA256SUMS.txt)
+          if [[ "$VALIDATION_ONLY" == true ]]; then
+            echo 'Validation-only run; no draft or release changes.'
+            exit 0
+          fi
           # Draft-only: candidate-* tags are deliberately not recognized by the updater.
           # Never overwrite, publish, mark latest, or sign as the upstream publisher.
           if gh release view "candidate-$RELEASE_TAG" --repo Himpq/rustyfiles >/dev/null 2>&1; then
