@@ -70,7 +70,7 @@ jobs:
           $release = git rev-parse 'FETCH_HEAD^{commit}'
           git fetch --no-tags https://github.com/Himpq/rustyfiles.git refs/heads/fork-source:refs/remotes/fork/source
           $base = 'afa45551decacd9ea1522b6738dee3bafb342db5'
-          $patch = '30ec35b334d81e1772c10046543062f64bba906a'
+          $patch = '7bf98dfd2ab2dfd348bcd24337e561306f21dd80'
           git merge-base --is-ancestor $patch refs/remotes/fork/source
           # Apply the reviewed patch to the release's exact tree. Conflicts end the job, not hand-wave resolutions.
           git merge-base --is-ancestor $base $release
